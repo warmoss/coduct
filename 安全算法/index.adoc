@@ -27,3 +27,5 @@ include::Fail-Stop签名原理讲解.adoc[]
 include::aes的IV需要保密吗.adoc[]
 
 include::Shor算法讲解.adoc[]
+
+include::后量子密码讲解.adoc[]

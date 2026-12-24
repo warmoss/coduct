@@ -1,0 +1,365 @@
+[[post-quantum-cryptography]]
+
+== 后量子密码讲解
+
+后量子密码(Post-Quantum Cryptography, PQC)是运行在经典计算机上, 能够抵抗量子计算机攻击的公钥密码体制. 它不依赖量子通信或量子硬件, 而是将安全性建立在量子计算机同样难以高效求解的数学问题上. 随着美国国家标准与技术研究院(NIST)完成首批标准并给出迁移时间表, PQC 已从理论研究进入工程落地阶段.
+
+=== 为什么需要后量子密码
+
+量子计算对现有密码体系的威胁主要集中在公钥密码:
+
+* **大整数分解和离散对数**可以被 <<Shor算法讲解.adoc#, Shor算法>> 在多项式时间内求解. RSA, Diffie-Hellman(DH), DSA, ECDSA, EdDSA 等依赖这些难题的算法都会失效.
+* **对称密码**受到 Grover 算法的平方根加速, 密钥的有效安全强度减半. AES-128 的量子穷举复杂度约为 stem:[2^{64}], 因此应升级到 AES-256.
+* **哈希函数**的原像搜索也会受到 Grover 算法影响. 一般哈希场景可继续使用 SHA-256, 长期签名和证书场景应使用 SHA-384 及以上输出.
+
+更现实的威胁是**先收集, 后解密(Harvest Now, Decrypt Later)**: 攻击者今天记录加密流量或备份数据, 等密码学相关量子计算机(Cryptographically Relevant Quantum Computer, CRQC)出现后再解密. 对需要保密十年以上的数据, 这种威胁已经发生. 同时, 密码迁移涉及协议, 证书, 硬件和供应链, 周期以年计, 不能等量子计算机成熟后再开始.
+
+[cols="2,3,3"]
+|===
+| 算法类别 | 代表算法 | 量子影响
+
+| 公钥加密和密钥交换
+| RSA, DH, ECDH, X25519
+| Shor 算法可在多项式时间内攻破
+
+| 数字签名
+| RSA-PSS, DSA, ECDSA, Ed25519
+| Shor 算法可从公钥恢复私钥
+
+| 对称加密
+| AES-128
+| Grover 算法将穷举复杂度降到约 stem:[2^{64}]
+
+| 哈希函数
+| SHA-256
+| 原像搜索受到平方根加速; 长期场景应提高输出长度
+|===
+
+NOTE: 对称密码不需要更换算法, 但应提高密钥长度. 新系统建议默认使用 AES-256; 长期签名和证书场景使用 SHA-384 及以上输出.
+
+=== 核心概念
+
+后量子密码(Post-Quantum Cryptography, PQC)::
+运行在经典计算机上, 能够抵抗已知经典算法和量子算法攻击的公钥密码体制. PQC 不要求通信双方拥有量子设备.
+
+密码学相关量子计算机(Cryptographically Relevant Quantum Computer, CRQC)::
+具备足够数量和纠错能力的量子计算机, 能够执行大规模 Shor 算法并攻破现有公钥密码.
+
+密码敏捷性(Crypto Agility)::
+系统在不改动核心业务逻辑的前提下, 替换密码算法, 参数集和密钥长度的能力. 它是长期应对密码分析进展和标准演进的基础.
+
+密钥封装机制(Key Encapsulation Mechanism, KEM)::
+用公钥生成临时共享密钥的机制. 封装方输入公钥, 输出随机共享密钥和密文; 解封装方输入私钥和密文, 恢复同一个共享密钥.
+
+混合模式(Hybrid)::
+同时使用经典算法和后量子算法, 将两者的输出组合后派生密钥或验证签名. 只要组合中的任一算法安全, 混合结果仍然安全.
+
+NIST 安全类别(Security Category)::
+用对称密码强度标定 PQC 安全级别的指标.
++
+* 类别 1, 3, 5 分别约等于 AES-128, AES-192, AES-256 的穷举难度.
+* 类别 2, 4 分别约等于 SHA-256, SHA-384 的碰撞搜索难度.
+
+=== 数学基础: 格密码
+
+大多数已标准化的 PQC 算法属于**格密码(Lattice-Based Cryptography)**. 设 stem:[B] 是基矩阵, 格是所有基向量整数线性组合构成的离散点集:
+
+[stem]
+++++
+L = B ZZ^m
+++++
+
+格上有两个经典难题:
+
+* **最短向量问题(Shortest Vector Problem, SVP)**: 在格中寻找长度最短的非零向量.
+* **最近向量问题(Closest Vector Problem, CVP)**: 给定目标点, 寻找格中距离它最近的向量.
+
+格密码的安全性通常归约到**带误差学习(Learning With Errors, LWE)** 问题. 给定矩阵 stem:[A] 和向量 stem:[b], 其中:
+
+[stem]
+++++
+b = A s + e (mod q)
+++++
+
+stem:[s] 是秘密向量, stem:[e] 是系数很小的误差向量. 没有误差 stem:[e] 时, 解线性方程组即可恢复 stem:[s]; 加入小误差后, 问题变成高维噪声线性方程, 攻击者难以区分噪声与秘密.
+
+LWE 的模块化变体 Module-LWE(MLWE)把向量空间换成多项式环 `R_q = ZZ_q[X]/(X^n+1)` 上的模, 在安全性与密钥, 密文大小之间取得平衡. ML-KEM 基于 MLWE; ML-DSA 同时依赖 Module-SIS(Short Integer Solution)和 MLWE.
+
+目前没有已知的多项式时间量子算法能够求解这些格问题, 最好的攻击仍是格基约简和混合攻击, 复杂度随维度指数增长. LWE 还具有最坏情况到平均情况的归约, 使参数选择具备理论基础.
+
+NOTE: PQC 提供的仍是计算安全性, 不是信息论安全性. 它依赖难题未被攻破, 因此需要跟踪密码分析进展并使用标准参数集.
+
+=== 算法家族
+
+[cols="1,2,3,4"]
+|===
+| 路线 | 困难问题 | 代表算法 | 特点与状态
+
+| 格
+| LWE, SIS, NTRU
+| ML-KEM, ML-DSA, FN-DSA
+| 性能均衡, 首批标准的主力
+
+| 哈希
+| 哈希函数的抗碰撞性和抗原像性
+| SLH-DSA(SPHINCS+)
+| 安全假设保守, 签名大且慢; 已标准化
+
+| 编码
+| 随机线性码译码
+| Classic McEliece, HQC
+| 公钥较大; HQC 作为备份 KEM 正在标准化
+
+| 多变量
+| 多变量二次方程(MQ)
+| Rainbow
+| 候选方案 2022 年被经典攻击攻破
+
+| 同源
+| 同源路径问题
+| SIKE
+| 候选方案 2022 年被经典攻击攻破
+|===
+
+NOTE: 多变量和同源路线并未被完全否定, 表中列出的是被攻破的特定候选方案. 这也说明 PQC 的数学假设仍可能被新的密码分析推翻, 混合模式和密码敏捷性因此尤为重要.
+
+=== NIST 标准与参数
+
+截至 2026 年 12 月, NIST 已正式发布三项 PQC 标准:
+
+[cols="1,2,2,2,2"]
+|===
+| 标准 | 算法 | 用途 | 前身或候选 | 状态
+
+| FIPS 203 | ML-KEM | 密钥封装(KEM) | CRYSTALS-Kyber | 2024-08 发布
+| FIPS 204 | ML-DSA | 数字签名 | CRYSTALS-Dilithium | 2024-08 发布
+| FIPS 205 | SLH-DSA | 数字签名 | SPHINCS+ | 2024-08 发布
+| 制定中 | FN-DSA | 数字签名 | Falcon | 标准化中
+| 制定中 | HQC | 密钥封装(KEM) | HQC | 2025 年选定, 标准化中
+|===
+
+ML-KEM 和 ML-DSA 是 FIPS 标准名称, 与竞赛候选 Kyber, Dilithium 在参数和编码上存在差异, 不保证线缆级兼容. 工程实现应以 FIPS 文档为准.
+
+[cols="2,3,2,3,3"]
+|===
+| 算法 | 参数集 | 安全类别 | 公钥(字节) | 密文或签名(字节)
+
+| ML-KEM | ML-KEM-512, 768, 1024 | 1, 3, 5 | 800, 1184, 1568 | 768, 1088, 1568
+| ML-DSA | ML-DSA-44, 65, 87 | 2, 3, 5 | 1312, 1952, 2592 | 2420, 3309, 4627
+|===
+
+表中为 FIPS 规定的原始字节数, 不包含 ASN.1, DER, PEM 等封装开销.
+
+SLH-DSA 提供 SHA2 和 SHAKE 两类哈希, 覆盖 128, 192, 256 三个安全级别, 并提供 s(小签名, 较慢)和 f(快速, 较大签名)两类变体. 其公钥仅 32 到 64 字节, 签名约 7 到 50 KB, 适合对签名体积不敏感但要求长期安全的场景.
+
+FN-DSA(Falcon)基于 NTRU 格, 签名约 0.7 到 1.3 KB, 验证速度快, 但签名涉及高斯采样和复杂的数值运算, 实现复杂且侧信道防护要求高. 它通常作为 ML-DSA 的补充, 而不是默认选择.
+
+=== 密钥封装: ML-KEM
+
+PQC 的密钥交换通常不使用传统公钥加密, 而使用**密钥封装机制(KEM)**. KEM 不直接加密业务数据, 而是用公钥封装出一个临时共享密钥, 再由对称加密保护数据.
+
+. **密钥生成(KeyGen)**: 接收方生成密钥对 stem:[(ek, dk)], 公开封装密钥 stem:[ek], 保密解封装密钥 stem:[dk].
+. **封装(Encaps)**: 发送方用 stem:[ek] 和随机数生成密文 stem:[c] 与共享密钥 stem:[K].
+. **解封装(Decaps)**: 接收方用 stem:[dk] 解封装 stem:[c], 恢复相同的 stem:[K].
+
+[plantuml, "ML-KEM 密钥封装流程", format=png]
+----
+@startuml
+participant "发送方" as A
+participant "接收方" as B
+B -> B: KeyGen()\n生成 (ek, dk)
+B --> A: 发送公钥 ek
+A -> A: Encaps(ek)\n生成密文 c 和共享密钥 K
+A --> B: 发送密文 c
+B -> B: Decaps(dk, c)\n恢复共享密钥 K
+note over A, B: 双方使用 K 派生对称会话密钥
+@enduml
+----
+
+ML-KEM 的内部结构是 K-PKE 加 FO(Fujisaki-Okamoto)变换: K-PKE 是格上的公钥加密方案, FO 变换把选择明文安全提升到 IND-CCA2, 并在解封装失败时输出伪随机密钥(implicit rejection), 不向攻击者泄露失败原因.
+
+ML-KEM 的输出是 32 字节共享密钥, 通常输入 HKDF 派生会话密钥, 而不是直接当作 AES 密钥使用. 这也能让同一份共享密钥适配不同的对称算法和协议上下文.
+
+=== 数字签名: ML-DSA
+
+ML-DSA 基于 Module-LWE 和 Module-SIS, 采用 Fiat-Shamir with aborts 范式. 其核心流程可以简化为:
+
+. **密钥生成**: 采样短秘密 stem:[s_1] 和 stem:[s_2], 计算 stem:[t = A s_1 + s_2], 公钥为 stem:[(A, t)], 私钥为 stem:[(s_1, s_2)].
+. **签名**: 采样掩码向量 stem:[y], 计算 stem:[w = A y] 和挑战 stem:[c = H(mu, w_1)]; 再计算 stem:[z = y + c s_1]. 若 stem:[z] 的范数超过界, 丢弃结果并重新采样.
+. **验证**: 检查 stem:[z] 的范数, 利用 stem:[A z - c t = w - c s_2] 重建 stem:[w_1], 再验证挑战 stem:[c] 是否匹配.
+
+其中 stem:[mu] 是消息代表值, stem:[w_1] 是 stem:[w] 的高位部分. 拒绝采样保证签名中的 stem:[z] 不泄露私钥信息; 由于可能重试, 签名耗时存在一定波动.
+
+ML-DSA 定义纯签名模式和预哈希模式(HashML-DSA). 预哈希模式先对消息做哈希再签名, 适合大消息和流式处理, 但必须严格遵守 FIPS 204 的域分离和哈希选择规则.
+
+=== 哈希签名: SLH-DSA
+
+SLH-DSA 是基于哈希函数的无状态签名方案. 它用 <<一次签名原理讲解.adoc#, 一次签名>> 和 Merkle 树组成超树, 安全性只依赖哈希函数的抗碰撞性和抗原像性, 不依赖格问题.
+
+* **优点**: 安全假设保守, 适合长期信任根, 固件签名, 代码签名和根证书.
+* **代价**: 签名体积大, 约 7 到 50 KB, 且签名速度慢; s 变体签名更小但更慢, f 变体速度更快但签名更大.
+
+SLH-DSA 不适合高并发 TLS 握手等对延迟和带宽敏感的场景, 但在密钥和签名生命周期长达十年以上的场景中具有独特价值.
+
+=== 性能与工程影响
+
+PQC 的主要工程挑战不是计算速度, 而是**密钥和签名体积**.
+
+[cols="2,2,2,3"]
+|===
+| 方案 | 公钥(字节) | 密文或签名(字节) | 说明
+
+| X25519 | 32 | 32 | 经典 ECDH, 作为对比基线
+| ML-KEM-768 | 1184 | 1088 | 替代 X25519 时握手增加约 2.3 KB
+| ECDSA P-256 | 33 到 65 | 64 到 72 | 经典签名, 作为对比基线
+| ML-DSA-65 | 1952 | 3309 | 签名和公钥显著增大
+| SLH-DSA-SHA2-128s | 32 | 7856 | 签名慢, 体积大
+|===
+
+表中为原始字节数; 证书链, ASN.1/DER 封装和协议字段会进一步放大开销. 在 TLS 1.3 中, 使用 ML-DSA 证书链时, 单张证书的签名和公钥就可能达到 5 KB 以上, 需要评估握手流量, 网络分片和中间设备限制.
+
+计算方面, ML-KEM 的密钥生成, 封装和解封装通常在微秒到毫秒级, ML-DSA 的签名和验证也较快, SLH-DSA 的签名则明显更慢. 但在高并发服务端和嵌入式设备上仍需压测; 更重要的是实现必须满足常数时间要求, 防止侧信道泄露私钥.
+
+工程上还需要同步更新:
+
+* **硬件**: HSM, TPM, 安全芯片和 TLS 卸载卡需要支持新算法与更大的密钥, 签名.
+* **协议与证书**: TLS, SSH, VPN, 代码签名, 证书模板, 密钥格式和签名算法 OID 都需要升级.
+* **供应链**: 浏览器, 操作系统信任库, 负载均衡, 网关和第三方 SDK 的支持进度需要提前确认.
+
+=== 混合模式
+
+迁移期最现实的策略是**混合模式(Hybrid)**: 同时使用经典算法和后量子算法, 只要其中一个算法安全, 组合结果就安全.
+
+[stem]
+++++
+K = KDF(K_c, K_p, transcript)
+++++
+
+stem:[K_c] 来自 X25519 等经典密钥交换, stem:[K_p] 来自 ML-KEM, stem:[transcript] 是握手上下文.
+
+TLS 1.3 的 `X25519MLKEM768` 将 X25519 与 ML-KEM-768 组合, 协商结果通过 HKDF 派生会话密钥. 主流浏览器和新版 TLS 库已开始支持 ML-KEM, 部署时应优先启用这类混合组.
+
+签名场景可以使用复合签名(同一消息同时附加经典签名和 PQC 签名)或双证书. 但证书链和验证逻辑更复杂, 需要 CA, 浏览器和操作系统信任库配合.
+
+WARNING: 混合不是把两个密文简单拼接后各自加密. 组合时必须绑定算法标识和握手上下文, 防止降级攻击和密钥混淆.
+
+=== 迁移路线
+
+密码迁移是一项跨协议, 跨团队, 跨供应链的工程, 建议按以下步骤推进:
+
+. **盘点密码资产**: 梳理 TLS, SSH, VPN, 证书, 代码签名, JWT, 数据库加密, 固件和第三方 SDK 中使用的算法, 参数, 密钥长度及生命周期.
+. **按风险排序**: 需要长期保密的数据优先迁移 KEM; 长期有效的签名, 根证书和固件优先迁移签名; 短生命周期会话可以稍后处理.
+. **建设密码敏捷性**: 将算法标识和参数配置化, 避免硬编码密钥或签名长度, 支持灰度切换和回滚; 优先选择已支持 PQC 的库和协议版本.
+. **试点混合模式**: 在 TLS, SSH, VPN 等边界先启用混合 KEM; 签名场景先做双证书或复合签名试点, 验证互操作性和性能.
+. **改造依赖链**: 更新 CA, HSM/TPM 固件, 证书模板, 协议栈, 中间设备和监控; 确认关键供应商的路线图.
+. **验证与下线**: 进行功能, 性能, 兼容性和侧信道测试; 制定旧算法禁用时间表, 并保留回滚预案.
+
+NIST IR 8547(2026)给出了联邦系统的参考过渡时间表:
+
+[cols="1,3,4"]
+|===
+| 时间 | 范围 | 参考要求
+
+| 2030 | 联邦高价值资产和高影响系统 | 完成密钥建立向 PQC 迁移
+| 2031 | 联邦高价值资产和高影响系统 | 完成数字签名向 PQC 迁移
+| 2035 | 联邦系统整体 | 完成迁移, 逐步淘汰量子脆弱算法
+|===
+
+非联邦组织不必照搬具体日期, 但应据此倒排自身计划. 对需要长期保密的数据, 先收集后解密的威胁意味着迁移必须尽早开始.
+
+=== 代码示例
+
+JDK 24 起标准库内置 ML-KEM(JEP 496)和 ML-DSA(JEP 497), 以下示例在 JDK 25 LTS 上可直接运行.
+
+[source,java]
+----
+import javax.crypto.Cipher;
+import javax.crypto.KEM;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.spec.NamedParameterSpec;
+
+public class PqcExample {
+    public static void main(String[] args) throws Exception {
+        KeyPairGenerator kemKpg = KeyPairGenerator.getInstance("ML-KEM"); // <1>
+        kemKpg.initialize(new NamedParameterSpec("ML-KEM-768")); // <2>
+        KeyPair recipient = kemKpg.generateKeyPair();
+
+        KEM kem = KEM.getInstance("ML-KEM");
+        KEM.Encapsulated encapsulated = kem.newEncapsulator(recipient.getPublic()).encapsulate(); // <3>
+        SecretKey senderKey = new SecretKeySpec(encapsulated.key().getEncoded(), "AES");
+        SecretKey receiverKey = new SecretKeySpec(
+                kem.newDecapsulator(recipient.getPrivate())
+                        .decapsulate(encapsulated.encapsulation()).getEncoded(), "AES"); // <4>
+
+        byte[] iv = new byte[12];
+        new SecureRandom().nextBytes(iv);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, senderKey, new GCMParameterSpec(128, iv));
+        byte[] ciphertext = cipher.doFinal("hello pqc".getBytes(StandardCharsets.UTF_8));
+
+        Cipher decrypt = Cipher.getInstance("AES/GCM/NoPadding");
+        decrypt.init(Cipher.DECRYPT_MODE, receiverKey, new GCMParameterSpec(128, iv));
+        System.out.println(new String(decrypt.doFinal(ciphertext), StandardCharsets.UTF_8));
+
+        KeyPairGenerator dsaKpg = KeyPairGenerator.getInstance("ML-DSA"); // <5>
+        dsaKpg.initialize(new NamedParameterSpec("ML-DSA-65"));
+        KeyPair signerKeys = dsaKpg.generateKeyPair();
+        byte[] message = "hello pqc".getBytes(StandardCharsets.UTF_8);
+
+        Signature signer = Signature.getInstance("ML-DSA");
+        signer.initSign(signerKeys.getPrivate());
+        signer.update(message);
+        byte[] signature = signer.sign();
+
+        Signature verifier = Signature.getInstance("ML-DSA");
+        verifier.initVerify(signerKeys.getPublic());
+        verifier.update(message);
+        System.out.println(verifier.verify(signature)); // <6>
+    }
+}
+----
+<1> JDK 24 及以上版本内置 ML-KEM 支持
+<2> ML-KEM-768 对应 NIST 安全类别 3
+<3> 封装只需要公钥, 输出密文和共享密钥
+<4> 解封装用私钥从密文恢复相同的共享密钥
+<5> ML-DSA 通过标准 Signature API 使用
+<6> 验证通过时输出 `true`
+
+NOTE: `KEM.Encapsulated.key()` 返回的密钥算法标识是 `ML-KEM`, 不能直接传给 AES `Cipher`; 示例通过 `SecretKeySpec` 提取原始字节. 生产环境应使用 HKDF 等 KDF 派生会话密钥, 并结合协议上下文做密钥确认.
+
+示例中的 `ML-KEM-768` 和 `ML-DSA-65` 分别对应 NIST 安全类别 3, 适合作为通用默认值. 高安全场景可选择 1024 或 87 参数集, 资源受限场景可在评估后选择 512 或 44.
+
+IMPORTANT: 不要把竞赛名称 `Kyber` 或 `Dilithium` 当作 JDK 算法名, 也不要假设它们与标准 ML-KEM, ML-DSA 线缆级兼容. 实际系统应优先使用 TLS 库或密码库提供的标准套件, 而不是在业务代码中自行拼装密码协议.
+
+=== 总结
+
+核心要点::
+* 后量子密码是在经典计算机上运行, 能够抵抗量子攻击的公钥密码体制, 不等同于量子通信.
+* Shor 算法攻破 RSA, DH, ECDSA 等主流公钥密码; Grover 算法使对称密钥有效强度减半, 应使用 AES-256 与 SHA-384 及以上输出.
+* NIST 首批标准为 ML-KEM(FIPS 203), ML-DSA(FIPS 204), SLH-DSA(FIPS 205); FN-DSA 和 HQC 仍在标准化.
+* 格密码是当前标准化的主力; KEM 用于建立共享密钥, 签名用于身份认证和完整性保护.
+* 迁移应以密码敏捷性为基础, 优先采用混合模式, 按数据生命周期和系统风险排序.
+
+常见误区::
+* **PQC 需要量子计算机**: PQC 是经典算法, 在现有硬件和网络上运行, 不需要量子设备.
+* **PQC 就是量子密钥分发(QKD)**: QKD 依赖量子信道和专用硬件; PQC 是软件算法, 解决公钥密码的量子威胁.
+* **把 RSA 密钥加长即可**: Shor 算法多项式时间攻破 RSA 和 ECC, 增加密钥长度不能改变渐近复杂度.
+* **ML-KEM 就是 Kyber**: 标准版与竞赛版在参数和编码上有差异, 不能混用.
+* **等量子计算机出现再迁移**: 数据可以被先收集后解密, 且迁移周期长, 必须提前规划.
+* **混合模式一定更慢**: 混合会增加握手字节数和计算量, 但通常可控, 安全性收益远大于开销.
+
+最佳实践::
+* 建立密码资产清单和迁移路线图, 为长期机密数据优先部署混合 KEM.
+* 使用经过验证的密码库和标准参数集, 不自行实现格运算或签名采样.
+* 评估签名和证书体积对协议, 网络, 中间设备和嵌入式设备的影响.
+* 为算法切换设计配置开关, 灰度发布和回滚机制.
+* 持续跟踪 NIST, IETF, CA/Browser Forum 和供应商的标准化进展.
+
+参考: <<Shor算法讲解.adoc#, Shor算法讲解>>, <<rsa原理讲解.adoc#, RSA原理讲解>>, <<pem证书讲解.adoc#, PEM证书讲解>>, <<一次签名原理讲解.adoc#, 一次签名原理讲解>>
