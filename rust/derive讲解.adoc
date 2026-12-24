@@ -1,0 +1,516 @@
+[[rust-derive-principles]]
+== derive讲解
+
+Rust 没有反射, 也不会为类型自动生成常用 trait 的实现. 一个表示坐标的结构体想要支持打印, 克隆, 比较或作为哈希表键, 就必须逐个实现 `Debug`, `Clone`, `PartialEq`, `Hash` 等 trait. 这些实现大多只是把字段挨个转发一遍, 手写既枯燥又容易与字段变化脱节. **derive** 用一行 `#[derive(...)]` 把这类样板代码交给编译器在编译期生成. 本文讲解 derive 的属性写法, 内置派生 trait 的具体行为, 展开原理, 以及如何编写自定义派生宏.
+
+=== 是什么与为什么
+
+==== 是什么
+
+derive:: Rust 的属性宏, 写在结构体, 枚举或联合体定义之前, 让编译器根据类型结构生成指定 trait 的实现.
+
+派生宏 (derive macro):: 实现 `#[derive(...)]` 能力的编译期宏; 一部分由 `rustc` 内置提供, 其余由过程宏 crate 提供.
+
+内置派生:: 标准库随编译器提供的可派生 trait, 包括 `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`.
+
+辅助属性 (helper attribute):: 派生宏可以在类型或字段上识别并消费的自定义属性, 例如 thiserror 的 `#[error("...")]`, serde 的 `#[serde(...)]`; 这类属性必须在派生宏声明时注册, 否则编译器报错.
+
+==== 为什么需要
+
+不用 derive 时, 一个包含 10 个字段的结构体要实现 `Debug`, 需写 10 行 `.field(...)`; 要实现 `PartialEq`, 需串联 10 个比较; 要实现 `Clone`, 需逐个字段复制. 字段增删后, 这些手写实现还要同步维护, 遗漏字段在编译期不会报错, 只会表现为行为偏差, 例如 `Clone` 忘了复制某个字段导致状态丢失.
+
+derive 把实现绑定在类型定义上, 字段变化后实现随之更新:
+
+* **消除样板代码:** 一行属性替代几十行机械实现
+* **保持一致:** 实现与字段定义同处一处, 不会漏字段
+* **编译期完成:** 不引入运行时反射, 生成的代码与手写实现等价
+* **语义可预测:** 内置派生的行为由语言规范固定, 阅读代码即可判断结果
+
+与手写实现的关系是: derive 覆盖大多数"逐字段转发"场景, 一旦语义偏离默认行为, 就回退到手写 `impl`.
+
+==== 内置可派生 trait 一览
+
+[cols="2,4,5"]
+|===
+| trait | 生成的行为 | 约束
+
+| `Debug` | 按字段名输出调试信息 | 所有字段实现 `Debug`
+| `Clone` | 逐字段克隆 | 所有字段实现 `Clone`
+| `Copy` | 按位复制 | 同时派生 `Clone`; 所有字段实现 `Copy`; 类型不能实现 `Drop`
+| `PartialEq` | 逐字段判断相等 | 所有字段实现 `PartialEq`
+| `Eq` | 声明相等关系为等价关系 | 同时派生 `PartialEq`; 所有字段实现 `Eq`
+| `PartialOrd` | 按字段声明顺序比较偏序 | 同时派生 `PartialEq`; 所有字段实现 `PartialOrd`
+| `Ord` | 按字段声明顺序比较全序 | 同时派生 `Eq` 与 `PartialOrd`; 所有字段实现 `Ord`
+| `Hash` | 按字段顺序计算哈希 | 所有字段实现 `Hash`; 语义需与 `Eq` 一致
+| `Default` | 用各字段默认值构造 | 所有字段实现 `Default`; 枚举需用 `#[default]` 标注单元变体
+
+|===
+
+`Display`, `Error`, `From` 等 trait 不在标准库的内置派生范围内, 需要手写实现, 或借助 thiserror, serde 这类第三方派生宏.
+
+=== 快速上手
+
+下面的结构体同时派生 9 个内置 trait:
+
+[source,rust]
+----
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]  // <1>
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    let origin = Point::default();                                          // <2>
+    let p = Point { x: 1, y: 2 };
+
+    assert_ne!(origin, p);
+    assert!(origin < p);                                                    // <3>
+
+    let copy = p;                                                           // <4>
+    assert_eq!(copy, p.clone());
+
+    let mut set = std::collections::HashSet::new();
+    set.insert(p);                                                          // <5>
+    assert!(set.contains(&Point { x: 1, y: 2 }));
+
+    println!("{p:?}");                                                      // <6>
+}
+----
+<1> 派生的 trait 之间可能存在依赖, 例如 `Copy` 依赖 `Clone`, `Eq` 依赖 `PartialEq`
+<2> 派生 `Default` 后, 所有字段取类型默认值, 即 `Point { x: 0, y: 0 }`
+<3> 结构体比较按字段声明顺序进行, 先比较 `x`, `x` 相等时再比较 `y`
+<4> 派生 `Copy` 后赋值是位复制, 原变量仍然有效, 不涉及所有权移动
+<5> 相等且哈希一致的派生实现可以直接作为 `HashSet`, `HashMap` 的键
+<6> 输出 `Point { x: 1, y: 2 }`
+
+=== 内置派生的行为
+
+==== Debug
+
+`#[derive(Debug)]` 生成 `std::fmt::Debug` 实现, 输出包含类型名与字段名, 通常用于日志和调试:
+
+[source,rust]
+----
+#[derive(Debug)]
+struct Rect {
+    width: u32,
+    height: u32,
+}
+
+let rect = Rect { width: 3, height: 4 };
+println!("{rect:?}");       // Rect { width: 3, height: 4 }
+println!("{rect:#?}");      // 多行缩进格式
+----
+
+派生实现使用 `debug_struct` 系列方法, 因此支持 `#` 美化标志. 需要注意两点:
+
+* `Debug` 的输出格式不等于稳定的序列化格式, 不要解析它的输出做业务判断
+* 结构中包含密码, token 等敏感字段时, 不要直接派生 `Debug`, 应手写实现并脱敏
+
+#### Clone 与 Copy
+
+`#[derive(Clone)]` 对每个字段调用 `clone()`. 如果字段类型实现了 `Copy`, 克隆就是复制; 如果字段是 `Vec`, `String`, 克隆会分配并拷贝堆内存.
+
+`#[derive(Copy)]` 标记类型为按位复制, 使用后原变量仍然可用. `Copy` 以 `Clone` 为父 trait, 所以必须同时派生 `Clone`:
+
+[source,rust]
+----
+#[derive(Clone, Copy)]
+struct Meters(u32);
+----
+
+派生 `Copy` 要求所有字段都是 `Copy`, 且类型自身没有实现 `Drop`. 拥有堆内存或需要释放资源的类型, 例如 `String`, `Vec`, `File`, 都不能是 `Copy`.
+
+需要留意 `Clone` 的隐藏成本: 公开方法接收 `&Config` 却在内部调用 `config.clone()`, 每次调用都会深拷贝配置. 大对象优先通过引用传递, 或使用 `Arc` 共享.
+
+#### PartialEq, Eq, PartialOrd, Ord
+
+这四个 trait 决定相等性与排序, 派生实现有明确的规则:
+
+* 结构体: 按**字段声明顺序**逐个比较
+* 枚举: 先按**变体声明顺序**比较, 变体相同再比较其中的字段
+* `PartialEq` 使用 `==`, `PartialOrd` 使用 `partial_cmp`
+
+[source,rust]
+----
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Version {
+    major: u8,
+    minor: u8,
+    patch: u8,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    Low,        // 最小
+    Medium,
+    High,       // 最大
+}
+
+fn main() {
+    let a = Version { major: 1, minor: 2, patch: 0 };
+    let b = Version { major: 1, minor: 10, patch: 0 };
+    assert!(a < b);                 // 先比较 major, 再比较 minor
+
+    assert!(Level::Low < Level::Medium);
+    assert!(Level::Medium < Level::High);
+}
+----
+
+字段或变体的声明顺序就是排序语义. 调整字段顺序, 交换枚举变体位置, 都会悄无声息地改变比较结果, 对公开类型属于破坏性变更.
+
+`Eq` 和 `Ord` 是标记性的全序约束, 要求所有字段都满足 `Eq`/`Ord`. 浮点数 `f32`, `f64` 只实现 `PartialEq` 与 `PartialOrd`, 因为 `NaN != NaN`; 含有浮点字段的结构体无法派生 `Eq` 和 `Ord`, 需要换用整数, 定点数, 或借助 `ordered-float` 之类提供全序包装的库.
+
+#### Default
+
+`#[derive(Default)]` 用各字段的 `Default::default()` 构造实例:
+
+[source,rust]
+----
+#[derive(Debug, Default)]
+struct RetryPolicy {
+    max_attempts: u32,      // 0
+    base_delay_ms: u64,     // 0
+}
+
+#[derive(Debug, Default)]
+enum Mode {
+    #[default]
+    ReadOnly,               // 默认变体
+    ReadWrite,
+}
+----
+
+枚举的默认值由 `#[default]` 标注, 且只能标在无字段的单元变体上; 含字段的变体不能作为默认变体.
+
+派生 `Default` 得到的是"类型零值", 不保证是合法业务值. 例如 `struct Port(u16)` 派生的默认端口是 0, 而对端口的校验通常要求非零. 这类类型应手写 `Default` 或通过构造函数保证不变量.
+
+#### Hash
+
+`#[derive(Hash)]` 按字段顺序把每个字段送入 `Hasher`, 枚举还会混入变体的判别值. 它必须与 `PartialEq` 的语义保持一致: 两个相等的值必须得到相同的哈希.
+
+[source,rust]
+----
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct UserId(u64);
+----
+
+只要 `PartialEq` 是派生的, 就可以放心同时派生 `Hash`, 两者包含的字段与顺序完全相同. 一旦手写 `PartialEq` 忽略了某个字段, 就不能再派生 `Hash`, 否则会出现"相等但哈希不同", 导致 `HashMap` 查不到已插入的键.
+
+=== 核心原理
+
+==== 派生宏生成什么
+
+`#[derive(...)]` 是编译期宏展开. 编译器读取类型结构, 为每个 trait 生成一个标准 `impl`, 追加在原类型定义之后. 以下类型:
+
+[source,rust]
+----
+#[derive(Debug, Clone, PartialEq)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+----
+
+展开后大致等价于:
+
+[source,rust]
+----
+impl std::fmt::Debug for Point {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Point")
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .finish()
+    }
+}
+
+impl Clone for Point {
+    fn clone(&self) -> Self {
+        Point {
+            x: self.x.clone(),
+            y: self.y.clone(),
+        }
+    }
+}
+
+impl PartialEq for Point {
+    fn eq(&self, other: &Self) -> bool {
+        self.x == other.x && self.y == other.y
+    }
+}
+----
+
+展开结果中没有任何反射或运行期注册: trait 方法在编译期确定, 调用走静态分发, 性能与手写实现一致. 也正因为生成的是普通 `impl`, 是否满足 trait 约束完全由 Rust 类型系统在编译期检查.
+
+==== 泛型约束
+
+派生的实现不是逐字段推导约束, 而是给**每个泛型类型参数**统一加上同名 trait 约束. 这意味着可能出现"多余的约束":
+
+[source,rust]
+----
+use std::marker::PhantomData;
+
+#[derive(Clone)]
+struct Handle<T> {
+    id: u64,
+    _marker: PhantomData<T>,
+}
+----
+
+派生出的实现等价于:
+
+[source,rust]
+----
+impl<T: Clone> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        Handle {
+            id: self.id.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+----
+
+`Handle<T>` 的克隆实际上只需要克隆 `id`, 并不关心 `T`, 但派生实现要求 `T: Clone`, 导致 `Handle<NonCloneType>` 无法克隆. 引用字段也有同样问题:
+
+[source,rust]
+----
+#[derive(Clone)]
+struct Borrowed<'a, T> {
+    data: &'a T,
+}
+----
+
+克隆 `&T` 不需要 `T: Clone`, 派生实现却会生成 `impl<'a, T: Clone> Clone for Borrowed<'a, T>`. 遇到这种情况有两条路:
+
+* 手写实现, 只声明真正需要的约束
+* 改用 `derivative` 等支持自定义约束的派生库
+
+#### 自定义派生宏
+
+内置派生只覆盖标准库的少数 trait, 实际开发中大量的 `#[derive(...)]` 来自过程宏 crate, 例如 serde, thiserror, clap. 自定义派生宏的编写分为三步.
+
+第一步, 创建过程宏 crate, 在 `Cargo.toml` 中声明 `proc-macro = true`:
+
+[source,toml]
+----
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["derive"] }
+----
+
+第二步, 用 `#[proc_macro_derive]` 声明入口, 并通过 `attributes(...)` 注册辅助属性:
+
+[source,rust]
+----
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, DeriveInput, LitStr};
+
+#[proc_macro_derive(Describe, attributes(describe))]        // <1>
+pub fn derive_describe(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);   // <2>
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+
+    let doc = match input.attrs.iter().find(|a| a.path().is_ident("describe")) {
+        Some(attr) => match attr.parse_args::<LitStr>() {
+            Ok(lit) => lit.value(),
+            Err(err) => return err.to_compile_error().into(), // <3>
+        },
+        None => name.to_string(),
+    };
+
+    quote! {
+        impl #impl_generics ::describe::Describe for #name #ty_generics #where_clause {  // <4>
+            fn describe(&self) -> ::std::string::String {
+                ::std::string::String::from(#doc)
+            }
+        }
+    }
+    .into()
+}
+----
+<1> `Describe` 是 `#[derive(Describe)]` 使用的名字, `attributes(describe)` 声明辅助属性 `#[describe("...")]`
+<2> `DeriveInput` 是 `syn` 对结构体, 枚举, 联合体的语法树表示
+<3> 把语法错误转成 `compile_error!`, 错误位置会指向属性
+<4> 生成的 trait 路径需写全限定路径, 避免使用方未导入 trait 时无法解析
+
+第三步, 在调用方使用:
+
+[source,rust]
+----
+use describe::Describe;
+
+#[derive(Describe)]
+#[describe("用户")]
+struct User {
+    name: String,
+}
+
+fn main() {
+    assert_eq!(User { name: "Ann".into() }.describe(), "用户");
+}
+----
+
+派生宏有几个边界需要清楚:
+
+* 派生宏只能由独立的 `proc-macro = true` crate 定义, 且定义它的 crate 不能使用自己定义的派生宏; 通常的做法是拆成 `xxx` 门面 crate 与 `xxx_derive` 实现 crate, 前者定义 trait 并重导出宏
+* 只能作用于结构体, 枚举, 联合体, 不能作用于 trait, 函数或 `impl` 块
+* 派生宏只能**追加**代码, 不能修改或删除原类型定义; 需要改写原项时应使用属性宏
+* 派生宏只看到语法树, 看不到已解析的类型信息, 无法判断字段类型是否实现了某个 trait
+* 生成代码中的 trait 约束由编译器检查, 宏自身不需要也不应该做类型推断
+
+=== 工作流程
+
+一次 `#[derive(...)]` 从源码到可执行代码的过程如下:
+
+[plantuml, "derive 编译期展开流程", format=png]
+----
+@startuml
+participant "rustc" as Compiler
+participant "派生宏" as Derive
+
+Compiler -> Compiler: 解析类型定义与 #[derive(...)]
+Compiler -> Derive: 传入 TokenStream
+Derive -> Derive: 解析字段与辅助属性
+Derive --> Compiler: 返回生成的 impl TokenStream
+Compiler -> Compiler: 把 impl 追加到原类型之后
+Compiler -> Compiler: 类型检查与 trait 约束求解
+Compiler -> Compiler: 代码生成
+@enduml
+----
+
+对应的步骤:
+
+. 编译器解析源码, 识别 `#[derive(...)]` 中列出的 trait
+. 内置派生由 `rustc` 直接处理; 自定义派生调用对应过程宏, 过程宏 crate 先以宿主机目标编译
+. 派生宏读取语法树, 生成 `impl` 代码并返回
+. 编译器把生成的 `impl` 与原类型合并, 进行类型检查, 验证字段是否满足 trait 约束
+. 检查失败时报错位置指向 `#[derive(...)]` 或对应字段
+. 检查通过后进入代码生成, 生成的代码与手写 `impl` 处于同等地位
+
+=== 工程实践
+
+==== 优先派生, 例外手写
+
+默认情况下优先使用派生实现. 当逻辑偏离"逐字段转发"时, 手写实现并保持 trait 之间的一致性:
+
+[source,rust]
+----
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+#[derive(Clone)]
+struct Session {
+    id: u64,
+    user: String,
+    token: String,
+}
+
+// 会话身份只由 id 决定, token 不参与相等判断
+impl PartialEq for Session {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Session {}
+
+// 与自定义 PartialEq 保持一致: 只哈希 id
+impl Hash for Session {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+// token 属于敏感信息, Debug 输出中脱敏
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("user", &self.user)
+            .field("token", &"***")
+            .finish()
+    }
+}
+----
+
+常见的手写场景:
+
+* **比较忽略缓存字段:** 手写 `PartialEq`, 同时手写 `Hash` 保持契约
+* **排序按业务优先级:** 手写 `Ord` 与 `PartialOrd`, `PartialOrd` 直接返回 `Some(self.cmp(other))`
+* **默认值需要校验:** 手写 `Default` 或只提供构造函数, 避免派生出的零值成为非法状态
+* **调试输出需要脱敏或精简:** 手写 `Debug`, 隐藏 token, 密码和大体积字段
+* **泛型约束需要放宽:** 泛型参数只作标记或只通过引用使用时, 手写实现去掉多余约束
+
+#### 公共类型与演进
+
+派生的 trait 实现属于类型的公开契约:
+
+* 删除某个 `#[derive(...)]` 会移除对应的 trait 实现, 属于破坏性变更
+* 字段顺序变化会改变 `PartialOrd`, `Ord` 以及 `Hash` 的结果, 对公开类型应视为破坏性变更
+* 枚举变体顺序变化会改变排序语义
+* 公开结构体与枚举建议标注 `#[non_exhaustive]`, 为后续新增字段或变体留出空间
+
+#### 派生宏生态
+
+社区 crate 通过派生宏扩展了可派生的能力:
+
+[cols="2,4,4"]
+|===
+| crate | 派生宏 | 用途
+
+| serde | `Serialize`, `Deserialize` | 序列化与反序列化
+| thiserror | `Error` | 实现 `std::error::Error`, `Display` 与 `From`
+| clap | `Parser`, `Subcommand`, `ValueEnum` | 命令行参数解析
+| strum | `EnumString`, `Display`, `EnumIter` | 枚举与字符串互转, 枚举迭代
+
+|===
+
+使用辅助属性时需要确保对应的派生宏在作用域内, 例如 `#[serde(...)]` 只在同时派生 `Serialize` 或 `Deserialize` 时有效, 否则会报"找不到属性"错误.
+
+#### 检查与排错
+
+想确认派生到底生成了什么代码, 可以使用 `cargo expand`:
+
+[source,shell]
+----
+cargo install cargo-expand
+cargo expand --lib
+----
+
+它输出宏展开后的完整源码, 适合排查"为什么多了一个 trait 约束", "为什么比较结果与预期不同"这类问题. 如果报错信息指向 `#[derive(...)]` 本身, 通常是字段不满足约束; 如果报错指向某个字段, 通常是宏在字段上发现了不支持的写法.
+
+=== 常见误区
+
+* **认为 derive 是运行时反射:** 派生在编译期展开为普通 `impl`, 生成代码中没有反射, 也不支持在运行期按名字访问字段
+* **认为 `Debug` 也能带来 `Display`:** 标准库不能派生 `Display`, 面向用户的展示格式需要手写
+* **只派生 `Copy` 不派生 `Clone`:** `Copy` 以 `Clone` 为父 trait, 单独使用无法通过编译
+* **给含浮点字段的类型派生 `Eq` 或 `Ord`:** 浮点数不满足全序与等价关系, 编译直接失败
+* **改变字段顺序后仍沿用派生排序:** 派生比较依赖声明顺序, 调整字段位置会改变排序结果
+* **手写 `PartialEq` 却保留派生的 `Hash`:** 相等语义与哈希字段不一致, 会导致 `HashMap` 查找失败
+* **以为派生宏能看到类型信息:** 派生宏只处理语法树, 字段类型是否实现某个 trait 由编译器检查
+* **让辅助属性脱离对应派生宏单独出现:** `#[serde(...)]`, `#[error(...)]` 等属性只有对应的派生宏注册过才合法
+* **在日志结构上直接派生 `Debug`:** 密码, token 等敏感字段会原样进入日志
+
+=== 总结
+
+derive 把"逐字段转发"的 trait 实现从手写代码变成了声明式属性, 在编译期生成与手写实现等价的 `impl`. 使用要点可以归纳为:
+
+* 逐字段语义正确的 trait 直接用内置派生: `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`
+* 记住派生之间的关系: `Copy` 需要 `Clone`, `Eq` 需要 `PartialEq`, `Ord` 需要 `Eq` 与 `PartialOrd`
+* 排序和哈希都依赖字段声明顺序, 修改顺序前先评估影响
+* 语义偏离逐字段转发时手写实现, 并保证 `PartialEq` 与 `Hash`, `Ord` 与 `Eq` 的一致性
+* 泛型类型遇到多余约束时, 手写实现或使用支持自定义约束的派生库
+* 第三方派生宏扩展了错误, 序列化, 命令行等场景, 辅助属性只在对应派生宏存在时使用
+
+参考: <<thiserror讲解.adoc#, thiserror讲解>>

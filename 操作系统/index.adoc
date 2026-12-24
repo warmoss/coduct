@@ -25,3 +25,5 @@ include::ubuntu cgroup原理讲解.adoc[]
 include::ubuntu负载原理讲解.adoc[]
 
 include::ubuntu Socket Activation 原理讲解.adoc[]
+
+include::linux ldconfig原理讲解.adoc[]

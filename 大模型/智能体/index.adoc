@@ -17,3 +17,7 @@ include::智能体到智能体协议讲解.adoc[]
 include::大模型RAG原理讲解.adoc[]
 
 include::copilot-instructions.md和AGENTS.md对比.adoc[]
+
+include::Copilot Modernize讲解.adoc[]
+
+include::GitHub Copilot Computer Use讲解.adoc[]

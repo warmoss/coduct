@@ -1,0 +1,837 @@
+[[bpaf-principles]]
+== bpaf讲解
+
+命令行参数解析看似只是读取几个字符串, 实际要处理短选项, 长选项, 可选值, 重复参数, 子命令, 帮助文本, 错误提示, 环境变量与 shell 补全等一整套约定. Rust 生态中 clap 占据主流, 而 **bpaf** 提供了另一种思路: 把每个参数看成一个可组合的解析器, 用解析器组合子 (parser combinator) 拼装出整个命令行的解析逻辑, 同时提供派生宏作为简洁写法. 本文基于最新稳定版 **0.9.29**, 从模型, 两套 API, 常用组合子与工程实践几个层面讲解 bpaf.
+
+=== 是什么与为什么
+
+==== 是什么
+
+bpaf:: 以解析器组合子为核心的命令行参数解析 crate; 核心 API 不依赖过程宏, 通过 `derive` 特性可选启用派生宏 `Bpaf`.
+
+Parser<T>:: 能消费命令行参数并产出类型 `T` 的组合单元; 支持 `map`, `parse`, `guard`, `optional`, `many`, `fallback` 等变换方法, 构造过程就是普通的 Rust 函数调用.
+
+OptionParser<T>:: 可运行的最终解析器, 在 `Parser<T>` 之上附加程序描述, 版本与用法等元信息; 通过 `run` 解析当前进程参数, 失败时输出诊断信息并退出.
+
+解析器组合子:: 把简单解析器当作值, 用组合子拼装复杂解析器的构造方式; 组合关系由 Rust 类型系统在编译期确定, 运行时没有配置表或反射.
+
+ParseFailure:: 解析未成功时的结果枚举, 区分输出到 stdout 的帮助与版本信息, 以及输出到 stderr 的错误信息; 主要用于单元测试.
+
+==== 为什么使用解析器组合子
+
+* **解析器是普通值:** 返回 `impl Parser<T>` 的函数可以在多个子命令和二进制之间复用, 再按需套上 `many`, `optional`, `fallback`
+* **类型即结果:** 解析成功直接得到强类型结构体或枚举, 不需要先拿到字符串再手工转换
+* **校验内聚:** `guard` 与 `parse` 把校验放进解析链, 错误在参数被消费的位置立即报出
+* **顺序即语义:** 变换链按书写顺序生效, 例如先逐项校验再收集, 还是先收集再整体校验, 结果明确
+* **易于测试:** 解析器构建完成后就是一组组合子对象, 测试时用 `run_inner` 注入参数数组即可
+
+==== 与 clap 的对比
+
+[cols="2,3,3"]
+|===
+| 维度 | bpaf | clap
+
+| 核心模型
+| 解析器组合子, 解析器是一等值
+| 派生结构体或 builder 链
+
+| 复用方式
+| 任意解析器可组合, 变换后再共享
+| 以类型或 builder 为边界复用
+
+| 依赖体积
+| 核心几乎零依赖, 特性按需开启
+| 默认引入的依赖较多
+
+| 子命令
+| `#[bpaf(command)]` 或 `OptionParser::command`
+| `#[command(subcommand)]`
+
+| 错误与帮助
+| 自动生成, 可给出相似选项建议
+| 成熟, 可定制项丰富
+
+| 生态集成
+| 专注解析本身, 提供补全与文档生成特性
+| 生态庞大, 配套 crate 多
+
+|===
+
+经验法则: 需要开箱即用的完整生态与大量现成集成时选 clap; 希望把参数解析写成可组合, 可复用的普通 Rust 函数, 或对依赖体积敏感时选 bpaf. 两者都要求位置参数与子命令排在命名参数之后.
+
+=== 快速上手
+
+在 `Cargo.toml` 中引入 bpaf 并启用派生特性:
+
+[source,toml]
+----
+[dependencies]
+bpaf = { version = "0.9.29", features = ["derive"] }
+----
+
+==== 派生式 API
+
+[source,rust]
+----
+use bpaf::Bpaf;
+
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(options, version)]                       // <1>
+/// 计算给定速度与距离下的传输时间
+pub struct Options {
+    /// 速度, 单位公里每小时
+    pub speed: f64,                             // <2>
+    /// 距离, 单位英里
+    pub distance: f64,
+}
+
+fn main() {
+    let opts = options().run();                 // <3>
+    println!("{opts:?}");
+}
+----
+<1> `options` 让派生宏生成返回 `OptionParser<Options>` 的函数; `version` 自动添加 `-V`/`--version` 并从 `Cargo.toml` 读取版本
+<2> 字段名默认成为长选项 `--speed=ARG`, 文档注释作为帮助文本, 类型为 `f64` 所以自动按 `FromStr` 解析
+<3> 派生宏按类型名转 snake_case 生成 `options()` 函数; `run()` 解析进程参数并在失败时输出诊断后退出
+
+运行效果:
+
+[source,shell]
+----
+$ app --speed 100 --distance 50
+Options { speed: 100.0, distance: 50.0 }
+
+$ app --speed 100
+Error: expected --distance=ARG, pass --help for usage information
+
+$ app --help
+计算给定速度与距离下的传输时间
+
+Usage: app --speed=ARG --distance=ARG
+
+Available options:
+        --speed=ARG      速度, 单位公里每小时
+        --distance=ARG   距离, 单位英里
+    -h, --help           Prints help information
+    -V, --version        Prints version information
+----
+
+==== 组合式 API
+
+不使用过程宏时, 同样的功能由基础解析器与 `construct!` 组合而成:
+
+[source,rust]
+----
+use bpaf::{construct, long, OptionParser, Parser};
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub speed: f64,
+    pub distance: f64,
+}
+
+pub fn options() -> OptionParser<Options> {
+    let speed = long("speed")
+        .help("速度, 单位公里每小时")
+        .argument::<f64>("SPEED");
+    let distance = long("distance")
+        .help("距离, 单位英里")
+        .argument::<f64>("DISTANCE");
+
+    construct!(Options { speed, distance })
+        .to_options()
+        .descr("计算给定速度与距离下的传输时间")
+        .version(env!("CARGO_PKG_VERSION"))
+}
+
+fn main() {
+    println!("{:?}", options().run());
+}
+----
+
+两段代码生成的帮助与行为一致: `to_options()` 把 `Parser<T>` 变成可运行的 `OptionParser<T>`, `descr`, `version`, `header`, `footer` 等方法补充元信息. 两套 API 共享同一套组合子, 可在同一个项目里混用.
+
+=== 基础参数类型
+
+bpaf 把命令行中的参数分为开关, 带值选项, 位置参数与子命令几类, 每类都有对应的组合式构造器与派生式注解:
+
+[cols="2,4,4,2"]
+|===
+| 类型 | 组合式写法 | 派生式注解 | 产出
+
+| 开关
+| `short('v').switch()`
+| 默认或 `#[bpaf(short, switch)]`
+| `bool`
+
+| 二值标识
+| `long("color").flag(On, Off)`
+| `#[bpaf(long("color"), flag(On, Off))]`
+| 自定义值
+
+| 必选标识
+| `long("release").req_flag(())`
+| `#[bpaf(long("release"), req_flag(()))]`
+| `()`
+
+| 带值选项
+| `long("out").argument::<PathBuf>("FILE")`
+| 默认或 `#[bpaf(argument("FILE"))]`
+| `T: FromStr`
+
+| 位置参数
+| `positional::<String>("INPUT")`
+| `#[bpaf(positional("INPUT"))]`
+| `T: FromStr`
+
+| 环境变量
+| `env("JOBS").argument::<usize>("N")`
+| `#[bpaf(env("JOBS"))]`
+| `T: FromStr`
+
+| 任意项
+| `any("TOKEN", ...)` 或 `literal("-x")`
+| `#[bpaf(any("TOKEN", ...))]`
+| `T`
+|===
+
+==== 命名选项与开关
+
+派生 API 会根据字段名与类型自动选择消费者 (consumer), 规则如下:
+
+* 字段名超过一个字符时生成长选项, 长度为 1 时生成短选项
+* 一旦出现 `short` 或 `long` 注解, 不再自动补齐另一种名称
+* `short` / `long` 不带参数时从字段名推导, 带参数时使用显式名称
+* 同一个字段可写多个 `long` / `short`, 第一个用于帮助展示, 其余作为隐藏别名
+* `bool` 字段默认是 `switch`, `()` 默认是必须出现的 `req_flag`, 其余类型默认按 `FromStr` 解析
+
+[source,rust]
+----
+use std::path::PathBuf;
+use bpaf::Bpaf;
+
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(options)]
+pub struct Options {
+    /// 输出详细日志
+    #[bpaf(short, long)]                                   // <1>
+    verbose: bool,
+
+    /// 输出文件, 未指定时写到标准输出
+    #[bpaf(short('o'), long("output"), argument("FILE"))]  // <2>
+    output: Option<PathBuf>,
+
+    /// 并发任务数
+    #[bpaf(short('j'), long("jobs"), env("JOBS"), fallback(4), display_fallback)]  // <3>
+    jobs: usize,
+}
+----
+<1> `short` 无参数取字段名首字母 `-v`, `long` 无参数取 kebab-case 的 `--verbose`
+<2> 显式指定短名与长名; `Option<PathBuf>` 自动补上 `optional`, 内部类型由字段类型推导
+<3> 同时接受 `-j`, `--jobs` 与环境变量 `JOBS`, 都缺失时取默认值 4, `display_fallback` 把默认值写入帮助文本
+
+对应的组合式写法把三段串在同一个 `NamedArg` 上:
+
+[source,rust]
+----
+use bpaf::{long, Parser};
+
+let jobs = long("jobs")
+    .short('j')
+    .env("JOBS")
+    .help("并发任务数")
+    .argument::<usize>("N")
+    .fallback(4)
+    .display_fallback();
+----
+
+==== 位置参数
+
+位置参数用于表示操作的核心对象, 例如 `cat FILE`, `cp SRC DST`. 在派生 API 中直接给字段加 `positional` 注解即可:
+
+[source,rust]
+----
+use std::path::PathBuf;
+use bpaf::Bpaf;
+
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(options)]
+pub struct Options {
+    /// 显示详细过程
+    #[bpaf(short, long)]
+    verbose: bool,
+
+    /// 输入文件
+    #[bpaf(positional("FILE"))]
+    files: Vec<PathBuf>,                                    // <1>
+}
+----
+<1> `Vec<T>` 自动补上 `many`, 可接收零个或多个位置参数; `Option<T>` 则会自动补上 `optional`
+
+关于位置参数的行为, 有几点需要明确:
+
+* **与命名参数混排:** 用户可以把位置参数写在选项前面或后面, bpaf 会先消费命名参数再按顺序消费位置参数
+* **`--` 分隔符:** 不带 `--` 时只接受不以 `-` 开头的项; 需要把 `--verbose` 这类值当作文件名时写成 `app -- --verbose`
+* **`strict` 模式:** `positional("FILE").strict()` 要求位置参数只能出现在 `--` 右侧, 适合包装会把未知选项透传给下层程序的命令
+* **顺序约束:** 位置参数与子命令的解析器必须放在所有命名参数之后, 派生 API 中对应字段要放在结构体末尾
+
+[WARNING]
+====
+违反位置约束时, bpaf 在生成帮助信息阶段就会 panic. 在测试中调用 `options().check_invariants(false)` 可以尽早暴露这类结构问题.
+====
+
+列表类字段的收集方式也可以显式控制:
+
+* `many()` 收集 0 个或多个
+* `some("至少需要一个文件")` 收集至少 1 个, 缺失时报告指定消息
+* `collect::<HashSet<_>>()` 收集到任意实现 `FromIterator` 的集合
+
+==== 环境变量与默认值
+
+`env` 让同一个选项同时支持命令行参数与环境变量, 优先级由 bpaf 统一处理, 不必在业务代码里再读一遍 `std::env`:
+
+[source,rust]
+----
+use bpaf::{short, Parser};
+
+let timeout = short('t')
+    .long("timeout")
+    .env("APP_TIMEOUT")
+    .help("超时秒数")
+    .argument::<u64>("SECS")
+    .fallback_with(|| default_timeout())                // <1>
+    .display_fallback();
+----
+<1> `fallback_with` 接受 `Fn() -> Result<T, E>`; 生成默认值也可能失败 (例如读取配置文件), 失败时按解析错误处理
+
+默认值的展示有三种方式:
+
+* `display_fallback()` 用 `Display` 格式化默认值并显示在帮助中
+* `debug_fallback()` 用 `Debug` 格式化
+* `format_fallback(f)` 用自定义函数格式化
+
+=== 组合与变换
+
+==== construct! 组合
+
+`construct!` 把多个解析器组合成一个, 依据参数形态有几种用法:
+
+[source,rust]
+----
+construct!(Options { speed, distance })     // 按字段名组合成结构体
+construct!(Command::Run { bin, args })      // 按字段名组合成枚举变体
+construct!(a, b)                            // 组合成元组
+construct!([run, build])                    // 多选一, 从左到右尝试
+----
+
+派生 API 中的组合规则与之一一对应:
+
+* **结构体字段**之间是并列关系, 所有字段都要解析成功
+* **枚举变体**之间是多选一关系, 同一时刻只有一个变体消费参数
+* 加 `#[bpaf(command)]` 的枚举变体变成子命令, 其余变体是普通的选项分支
+
+多选一时需要注意顺序: bpaf 不检查参数名冲突, 多个分支可以声明同名参数. 解析时**先消费命令行最左可用参数的分支胜出, 位置相同则写在前的分支胜出**. 因此 `--test` 同时可能是开关和带值选项时, 应把带值版本放在前面.
+
+==== 变换与校验
+
+变换方法都是 `Parser` trait 上的链式方法, 派生式注解中可以直接使用同名写法:
+
+[cols="2,4,4"]
+|===
+| 方法 | 作用 | 失败处理
+
+| `map(f)`
+| 把 `T` 转换为 `R`
+| 不会失败
+
+| `parse(f)`
+| 把 `T` 可失败地转换为 `R`, `f: Fn(T) -> Result<R, E>`, `E: ToString`
+| 返回 `Err` 即报错
+
+| `guard(check, msg)`
+| 用 `Fn(&T) -> bool` 校验值
+| 不满足时报 `msg`
+
+| `fallback(v)`
+| 缺失时使用默认值 `v`
+| 只处理缺失
+
+| `fallback_with(f)`
+| 缺失时调用 `Fn() -> Result<T, E>` 生成默认值
+| 生成失败即报错
+
+| `optional()`
+| 缺失时得到 `None`
+| 只处理缺失
+
+| `many()`
+| 收集 0 个或多个
+| 只处理缺失
+
+| `some(msg)`
+| 收集至少 1 个
+| 缺失时报 `msg`
+
+| `collect::<C>()`
+| 收集到任意 `FromIterator` 集合
+| 只处理缺失
+
+| `count()`
+| 统计出现次数
+| 只处理缺失
+
+| `last()`
+| 多次出现时取最后一个
+| 只处理缺失
+
+|===
+
+校验与收集的顺序会改变语义:
+
+[source,rust]
+----
+use bpaf::{positional, Parser};
+
+let a = positional::<usize>("N")
+    .guard(|&n| n < 10, "N 必须小于 10")
+    .many();                                  // <1>
+
+let b = positional::<usize>("N")
+    .many()
+    .guard(|ns| ns.iter().all(|&n| n < 10), "所有 N 都必须小于 10");  // <2>
+----
+<1> 先逐个校验再收集, 遇到非法值立即报错
+<2> 先收集再整体校验, 报错时只给出整体消息
+
+派生式写法把同样的链写在字段注解中, 顺序即调用顺序:
+
+[source,rust]
+----
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use bpaf::Bpaf;
+
+fn at_least_1024(port: &u16) -> bool {
+    *port >= 1024
+}
+
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(options)]
+pub struct Options {
+    /// 监听端口
+    #[bpaf(short('p'), argument("PORT"), guard(at_least_1024, "端口必须大于等于 1024"))]
+    port: u16,
+
+    /// 监听地址, 形如 127.0.0.1:8080
+    #[bpaf(short, argument::<String>("ADDR"), parse(|s: String| s.parse::<SocketAddr>()))]  // <1>
+    listen: SocketAddr,
+
+    /// 输入文件, 至少一个
+    #[bpaf(positional("FILE"), some("至少需要一个输入文件"))]
+    files: Vec<PathBuf>,
+}
+----
+<1> 需要自定义解析逻辑时, 用 turbofish 指定原始类型为 `String`, 再用 `parse` 转成目标类型
+
+==== 缺失与非法
+
+`optional`, `many`, `some`, `collect` 默认只在**参数缺失**时生效; 参数存在但解析失败 (例如把 `abc` 传给数值选项) 仍会报错. 如果希望把"存在但非法"也当作缺失处理, 在它们之后调用 `catch()`:
+
+[source,rust]
+----
+use bpaf::{construct, positional, OptionParser, Parser};
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    prefix: Option<usize>,
+    command: String,
+}
+
+pub fn options() -> OptionParser<Options> {
+    let prefix = positional::<usize>("PREFIX")
+        .help("可选的数字前缀")
+        .optional()
+        .catch();                             // <1>
+    let command = positional::<String>("COMMAND")
+        .help("命令名");
+
+    construct!(Options { prefix, command }).to_options()
+}
+----
+<1> 输入 `abc` 时, 前缀解析失败会被当作"未提供前缀", `abc` 留给后面的 `COMMAND` 消费
+
+==== 相邻参数组
+
+有些参数要求在命令行上连续出现, 例如 `--user alice --pass secret` 作为一组, 中间不允许插入其他选项. 组合式 API 在 `construct!` 之后调用 `adjacent()`, 派生 API 给嵌套类型加 `#[bpaf(adjacent)]`:
+
+[source,rust]
+----
+use bpaf::Bpaf;
+
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(adjacent)]                                // <1>
+pub struct Credentials {
+    /// 用户名
+    #[bpaf(long("user"), argument("USER"))]
+    user: String,
+    /// 密码
+    #[bpaf(long("pass"), argument("PASS"))]
+    pass: String,
+}
+
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(options)]
+pub struct Options {
+    /// 可选的认证信息
+    #[bpaf(external(credentials), optional)]     // <2>
+    auth: Option<Credentials>,
+}
+----
+<1> 生成的解析器要求组内参数在命令行上连续出现
+<2> `external` 调用由 `Credentials` 生成的解析器函数; 显式写了 `optional` 后不再隐式推导
+
+`external` 是派生 API 复用嵌套解析器的入口: 不带参数时按字段名查找同名函数, 也可以写成 `external(函数名)` 指向自定义解析器.
+
+=== 子命令
+
+==== 派生式定义
+
+把多个子命令放在同一个枚举里, 给变体加 `#[bpaf(command)]`:
+
+[source,rust]
+----
+use std::path::PathBuf;
+use bpaf::Bpaf;
+
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(options, version)]
+pub enum Command {
+    /// 运行指定程序
+    #[bpaf(command("run"))]                      // <1>
+    Run {
+        /// 程序路径
+        #[bpaf(long("bin"), argument("BIN"))]
+        bin: PathBuf,
+
+        /// 传给程序的参数
+        #[bpaf(positional("ARG"))]
+        args: Vec<String>,
+    },
+
+    /// 运行内置自检
+    #[bpaf(command)]                             // <2>
+    Test,
+}
+
+fn main() {
+    let cmd = command().run();                   // <3>
+    println!("{cmd:?}");
+}
+----
+<1> 显式指定子命令名, 还可以追加 `long("r")` 等隐藏别名
+<2> 不带参数时把变体名转换为 kebab-case, `Test` 对应 `test`
+<3> 枚举名 `Command` 生成 `command()` 函数, 每个子命令拥有独立的参数与帮助
+
+`command` 注解必须位于变体注解列表的第一位; 变体上还可以使用 `descr`, `header`, `footer`, `usage`, `fallback_to_usage`, `hide` 等修饰.
+
+==== 组合式定义
+
+组合式 API 先为每个子命令构造 `OptionParser`, 再用 `command` 转成普通解析器参与组合:
+
+[source,rust]
+----
+use std::path::PathBuf;
+use bpaf::{construct, long, positional, pure, OptionParser, Parser};
+
+#[derive(Debug, Clone)]
+pub enum Command {
+    Run { bin: PathBuf, args: Vec<String> },
+    Test,
+}
+
+fn run() -> impl Parser<Command> {
+    let bin = long("bin")
+        .help("程序路径")
+        .argument::<PathBuf>("BIN");
+    let args = positional::<String>("ARG")
+        .help("传给程序的参数")
+        .many();
+    construct!(Command::Run { bin, args })
+}
+
+pub fn options() -> OptionParser<Command> {
+    let run = run()
+        .to_options()
+        .descr("运行指定程序")
+        .command("run");
+
+    let test = pure(Command::Test)
+        .to_options()
+        .descr("运行内置自检")
+        .command("test");
+
+    construct!([run, test]).to_options()
+}
+----
+
+子命令解析器必须放在组合的末尾. 对于至少需要一个子命令的程序, 可以用 `fallback_to_usage()` 让无参数调用直接打印帮助, 而不是报错.
+
+=== 帮助信息与文档
+
+bpaf 的帮助文本完全由解析器定义推导而来, 不需要单独维护一份说明:
+
+* 字段与类型上的文档注释自动成为帮助文本
+* 结构体或枚举上的文档注释按**双空行**分块: 第一块是描述 (descr), 第二块是 header, 第三块是 footer
+* `help("...")` 显式覆盖单条帮助; 派生式写作 `#[bpaf(help("..."))]`
+* `descr`, `header`, `footer`, `version`, `usage`, `max_width` 作用于整个 `OptionParser`
+* `fallback_to_usage()` 或 `#[bpaf(options, fallback_to_usage)]` 让无参数调用打印帮助
+
+[source,rust]
+----
+use std::path::PathBuf;
+use bpaf::Bpaf;
+
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(options, version, fallback_to_usage)]
+/// 批量转换输入文件
+///
+///
+/// 支持 JSON, YAML 与 TOML 三种输入格式
+///
+///
+/// 更多示例见项目主页
+pub struct Options {
+    /// 输出格式
+    #[bpaf(short('f'), long("format"), fallback("json".to_string()), display_fallback)]
+    format: String,
+
+    /// 输入文件
+    #[bpaf(positional("FILE"))]
+    files: Vec<PathBuf>,
+}
+----
+
+单个解析器上还能做更细的控制:
+
+[cols="2,5"]
+|===
+| 方法 | 作用
+
+| `group_help("...")`
+| 为一组参数添加共同说明, 帮助中归到同一小节
+
+| `hide()`
+| 从帮助文本中完全隐藏, 参数本身仍可解析
+
+| `hide_usage()`
+| 只从 Usage 行隐藏, 帮助列表仍保留
+
+| `custom_usage("...")`
+| 替换该解析器在 Usage 行中的片段
+
+| `usage("...")`
+| 在 `OptionParser` 上整体覆盖 Usage 行
+
+| `max_width(n)`
+| 调整帮助文本的折行宽度, 默认 100
+
+|===
+
+帮助文本默认不带颜色. 启用 `bright-color` 或 `dull-color` 特性后会用颜色区分参数与说明; 作为发布的命令行程序, 建议在自身 `Cargo.toml` 中把颜色特性透传出去:
+
+[source,toml]
+----
+[features]
+bright-color = ["bpaf/bright-color"]
+----
+
+启用 `docgen` 后还能从同一份解析器定义渲染文档, 提供 `render_markdown`, `render_html` 与 `render_manpage` 三个方法, 可作为子命令或构建脚本的一部分生成外部文档.
+
+=== 运行与测试
+
+`OptionParser::run` 面向最终用户: 解析成功返回 `T`; `--help` 与 `--version` 输出到 stdout 后正常退出; 解析错误输出到 stderr 并以非零码退出. 需要自行控制退出码或做清理时, 使用 `run_inner(Args::current_args())`:
+
+[source,rust]
+----
+use bpaf::Args;
+
+fn main() {
+    match options().run_inner(Args::current_args()) {
+        Ok(opts) => println!("{opts:?}"),
+        Err(failure) => {
+            failure.print_message(100);          // <1>
+            std::process::exit(failure.exit_code());
+        }
+    }
+}
+----
+<1> `print_message` 按失败类型把文本打印到 stdout 或 stderr; 也可以手动匹配 `ParseFailure` 的变体接入日志系统
+
+测试中直接传入参数切片, 不接触真实进程参数:
+
+[source,rust]
+----
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invariants_hold() {
+        options().check_invariants(false);                    // <1>
+    }
+
+    #[test]
+    fn parses_valid_args() {
+        let opts = options()
+            .run_inner(&["--speed", "100", "--distance", "50"])
+            .unwrap();                                        // <2>
+        assert_eq!(opts.speed, 100.0);
+    }
+
+    #[test]
+    fn prints_help_to_stdout() {
+        let help = options()
+            .run_inner(&["--help"])
+            .unwrap_err()                                     // <3>
+            .unwrap_stdout();
+        assert!(help.contains("--speed"));
+    }
+
+    #[test]
+    fn reports_errors_to_stderr() {
+        let err = options()
+            .run_inner(&["--speed", "100"])
+            .unwrap_err()
+            .unwrap_stderr();
+        assert!(err.contains("--distance"));
+    }
+}
+----
+<1> `check_invariants(false)` 检查位置参数与子命令顺序等内部约束, 不满足时 panic
+<2> `run_inner` 接受可转换为 `Args` 的参数, 切片即可
+<3> 帮助与版本归为 `ParseFailure::Stdout`, 错误归为 `ParseFailure::Stderr`; 测试中颜色已被剥离
+
+NOTE: 帮助文本的具体排版可能随版本调整, 测试中宜断言关键子串; 需要完整快照对比时, 应固定 bpaf 版本.
+
+=== 补全与发布
+
+启用 `autocomplete` 特性后, bpaf 支持 bash, zsh, fish 与 elvish 的动态补全, 不仅补全选项名与子命令名, 也能补全参数值:
+
+[source,rust]
+----
+use std::path::PathBuf;
+use bpaf::{positional, Parser, ShellComp};
+
+let input = positional::<PathBuf>("FILE")
+    .help("输入文件")
+    .complete_shell(ShellComp::File { mask: Some("*.json") })  // <1>
+    .many();
+----
+<1> `ShellComp::File` 按文件补全, `ShellComp::Dir` 只补全目录; 自定义候选用 `complete(f)`, 传入 `Fn(&T) -> Vec<(M, Option<M>)>`
+
+补全脚本只需生成一次:
+
+[source,shell]
+----
+$ app --bpaf-complete-style-bash >> ~/.bash_completion
+$ app --bpaf-complete-style-zsh > ~/.zsh/_app
+$ app --bpaf-complete-style-fish > ~/.config/fish/completions/app.fish
+$ app --bpaf-complete-style-elvish >> ~/.config/elvish/rc.elv
+----
+
+生成的文件只是"向程序询问候选值"的脚本, 选项变化后无需重新生成, 但要求程序位于 `PATH` 中.
+
+bpaf 的特性按需开启:
+
+[cols="2,5"]
+|===
+| 特性 | 作用
+
+| `derive`
+| 重新导出 `Bpaf` 派生宏, 使用派生 API 时必须开启
+
+| `autocomplete`
+| 动态 shell 补全与 `complete` / `complete_shell`
+
+| `docgen`
+| `render_markdown`, `render_html`, `render_manpage`
+
+| `batteries`
+| 用公开 API 实现的常用辅助解析器
+
+| `bright-color`, `dull-color`
+| 帮助文本着色, 会引入额外依赖
+
+|===
+
+=== 工作流程
+
+一次典型的命令行解析过程如下:
+
+[plantuml, "bpaf 解析器构建与运行流程", format=png]
+----
+@startuml
+start
+:定义目标数据类型 (结构体或枚举);
+:为每个字段声明基础解析器 (short / long / positional / switch / argument);
+:用 construct! 或派生宏组合;
+:按需链式变换 (map / guard / optional / many / fallback);
+:to_options 附加描述与版本;
+:run 或 run_inner;
+if (解析成功?) then (是)
+  :得到强类型值 T;
+else (否)
+  if (输出到 stdout?) then (是)
+    :帮助或版本文本, 正常退出;
+  else (否)
+    :错误信息写入 stderr, 非零退出;
+  endif
+endif
+stop
+@enduml
+----
+
+对应步骤:
+
+. 设计接收参数的数据类型, 字段对应参数, 嵌套类型对应参数组
+. 声明基础解析器, 或依赖派生规则从字段名与类型自动推断
+. 组合解析器: 并列用结构体字段或元组, 多选用枚举或 `construct!([...])`
+. 追加变换与校验, 直到产出目标类型
+. 调用 `to_options()` 生成 `OptionParser`, 补充描述, 版本与用法
+. 调用 `run()` 解析进程参数; 测试中用 `run_inner` 注入参数
+
+bpaf 只提供 applicative 能力, 没有 monadic 能力: **不能用已解析出的值决定后续如何解析**. 可以表达"提供 `--stdout` 或 `--file PATH` 二者其一", 因为分支结构在组合时已确定; 不能表达"先解析 `-o` 的值, 再根据它决定是否要求 `-f`". 这个限制换来了可预测的帮助生成与补全.
+
+=== 工程实践
+
+* **位置参数靠后:** 位置参数与子命令的解析器始终放在命名参数之后, 并用 `check_invariants(false)` 在测试中守住
+* **复用解析器:** 把一组参数写成返回 `impl Parser<T>` 的函数, 子命令与二进制之间共享, 再按需套 `many` / `optional` / `fallback`
+* **校验放进解析链:** 能用 `guard` 与 `parse` 表达的条件不要留到 `main` 里, 让错误在参数处直接报出
+* **默认值配展示:** 使用 `fallback` 时同时加 `display_fallback`, 帮助文本才包含默认值
+* **环境变量统一入口:** 用 `env` 合并命令行与环境变量, 避免散落各处的 `std::env::var`
+* **派生与组合混用:** 参数结构规整的部分用派生宏, 需要特殊组合或动态生成的字段用组合式 API
+* **派生特性最小化:** 只用组合式 API 时不要开启 `derive`; 颜色特性透传为自身 crate 的 feature
+* **给解析器写测试:** 至少覆盖一个正常值, 一个缺失参数, 一个非法值, 加上 `check_invariants`
+
+=== 常见误区
+
+* **把位置参数或子命令写在命名字段之前:** 生成帮助时直接 panic, 应把位置字段放到结构体末尾
+* **认为 bpaf 能按已解析值动态决定后续解析:** 只有静态组合, 分支必须在写代码时就确定
+* **多选一分支顺序写反:** `--test` 同时可能是开关与带值选项时, 带值版本应写在前面
+* **认为 `optional` 会吞掉所有解析错误:** 它只处理缺失; 要把非法值也当作缺失需再链 `.catch()`
+* **在派生式里只写 `#[bpaf(optional)]` 不写消费者:** 需要同时指定 `argument` / `positional` 等
+* **忘记开启 `derive` 特性:** 编译时报找不到 `Bpaf` 宏
+* **用 `run` 之后还想处理 `--help`:** `run` 会直接退出进程; 需要控制流程或退出码时用 `run_inner`
+* **对帮助文本做完整快照断言:** 排版会随版本调整, 宜断言关键子串或固定版本
+
+=== 总结
+
+bpaf 的核心是 `Parser<T>` 组合子, 派生宏只是生成组合代码的语法糖. 使用要点可以归纳为:
+
+* 结构体字段表示并列, 枚举变体表示多选一, 带 `#[bpaf(command)]` 的变体表示子命令
+* 变换链顺序决定语义: `guard` 在 `many` 前是逐项校验, 在 `many` 后是整体校验
+* 缺失用 `fallback` / `optional`, 重复用 `many` / `some` / `collect`, 可失败转换用 `parse`, 校验用 `guard`
+* 位置参数与子命令必须排在命名参数之后, 用 `check_invariants` 在测试中校验
+* 用 `run_inner` 注入参数写单元测试, 用 `autocomplete` 与 `docgen` 补齐补全和外部文档
+
+参考: <<derive讲解.adoc#, derive讲解>>

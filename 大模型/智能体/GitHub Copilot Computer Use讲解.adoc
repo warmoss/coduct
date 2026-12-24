@@ -1,0 +1,350 @@
+[[copilot-computer-use]]
+== GitHub Copilot Computer Use讲解
+
+GitHub Copilot 的 **Computer Use**(计算机使用) 能力让智能体像人一样观察和操作桌面应用: 读取窗口内容, 点击控件, 输入文本, 按键, 滚动和拖动, 从而完成没有 API, 命令行或 MCP 集成的工作流. 它把智能体的行动范围从代码仓库和终端扩展到图形界面, 但同时也把权限, 审批与安全边界推到更关键的位置.
+
+参考: <<大模型/智能体/大模型MCP原理讲解.adoc#, 大模型MCP原理讲解>>, <<大模型/智能体/智能体客户端协议讲解.adoc#, 智能体客户端协议讲解>>, <<大模型/智能体/Copilot Modernize讲解.adoc#, Copilot Modernize讲解>>, <<大模型/大模型如何做到调用工具的.adoc#, 大模型如何做到调用工具的>>
+
+=== 什么是 Computer Use
+
+Computer Use:: GitHub Copilot 在智能体会话中操作桌面应用的能力. 它通过操作系统的辅助功能树或截图理解界面, 并代表用户执行鼠标与键盘操作, 可跨应用完成工作流. 目前为公开预览, 可能发生变化.
+辅助功能树(Accessibility Tree):: 操作系统提供的界面语义结构, 以树形层级描述窗口, 按钮, 文本框, 列表等控件及其属性. 它是比截图更结构化, 也更稳定的界面信息来源.
+视觉上下文(Visual Context):: 通过截图获得的界面像素信息. 当辅助功能树缺少足够信息, 或任务需要判断图形, 布局, 图表等视觉内容时使用.
+审批闸门(Approval Gate):: 控制应用前的人机确认环节. 按当前工具权限设置, Copilot 可能要求用户针对目标应用与操作选择允许, 始终允许或拒绝.
+云沙盒(Cloud Sandbox):: GitHub 托管的隔离 Linux 环境, 包含桌面和预装浏览器. 云会话中的 Computer Use 运行在沙盒内, 不会访问用户计算机上的应用与文件.
+Browser Use:: 与 Computer Use 并列的浏览器任务能力. 它通过与 Copilot 客户端配合的浏览器扩展操作网页, 覆盖表单填写, 网页测试, 页面信息提取等场景.
+
+Computer Use 的目标不是取代 API, 而是覆盖**最后一公里**的图形界面自动化:
+
+* **传统与仅 GUI 软件** - 没有 API, CLI 或 MCP 集成的旧系统与桌面工具
+* **跨应用工作流** - 在多个应用之间搬运, 汇总或更新信息
+* **演示与文档** - 更新演示文稿内容, 整理窗口中的状态信息
+* **重复的 GUI 录入** - 在只提供图形界面的系统中输入或修改数据
+
+TIP: Computer Use 面向必须与视觉界面交互的任务. 如果 API, MCP Server, 终端命令, 文件系统工具或专用浏览器工具可以直接完成任务, 这些工具通常提供更结构化的信息和更可预测的结果.
+
+=== 能力选择
+
+Copilot 会在处理提示时自行选择工具. 设计任务时, 可以按以下优先级评估实现方式:
+
+[cols="2,3,3"]
+|===
+| 任务类型 | 首选方式 | 原因
+
+| 系统或服务提供 API
+| API, SDK 或 MCP Server
+| 输入输出结构化, 可校验, 可重放
+
+| 代码, 文件与构建操作
+| 终端命令, 文件系统工具
+| 确定性高, 变更可审查
+
+| 网页交互与 Web 应用测试
+| Browser Use 或浏览器自动化工具
+| 面向 DOM 与页面状态, 比操作整个桌面更精准
+
+| 桌面应用, 传统客户端, 仅 GUI 系统
+| Computer Use
+| 没有更直接的接口, 只能通过界面交互
+|===
+
+Browser Use 与 Computer Use 是两项独立能力, 但并非完全无关: 在 GitHub Copilot app 中, 必须先启用 Computer Use, 才能启用 Browser Use. 企业管理员可通过 `features.browserUse` 与 `features.computerUse` 分别控制.
+
+=== 工作原理
+
+Computer Use 不是单一的动作 API, 而是一套**感知-决策-执行-反馈**的闭环. 在 Copilot CLI 的排查说明中可以看到, 它以捆绑的 `computer-use` 插件, 对应的 MCP server 以及关联技能交付; Copilot app 的 `/computer show` 同样会报告插件与 MCP 状态.
+
+[plantuml, "GitHub Copilot Computer Use 整体架构", format=png]
+----
+@startuml
+skinparam componentStyle rectangle
+
+actor "开发者" as User
+
+package "Copilot 会话" {
+  [Agent 循环\n(模型决策)] as Agent
+  [工具选择\n(API / CLI / MCP / Browser Use / Computer Use)] as Tools
+}
+
+package "Computer Use 运行时" {
+  [computer-use 插件] as Plugin
+  [MCP Server] as MCP
+  [权限闸门\n(Allow / Always allow / Deny)] as Gate
+  [感知层\n(辅助功能树 / 截图)] as Sense
+  [动作层\n(点击 / 输入 / 按键 / 滚动 / 拖动)] as Act
+}
+
+package "执行环境" {
+  [本地桌面应用\n(macOS / Windows / Linux)] as Local
+  [云沙盒\n(Linux 桌面 + 浏览器)] as Cloud
+}
+
+rectangle "企业策略\nfeatures.computerUse" as Policy
+
+User --> Agent
+Agent --> Tools
+Tools --> Plugin
+Plugin --> MCP
+MCP --> Gate
+Gate --> Sense
+Gate --> Act
+Sense --> Local
+Act --> Local
+Sense --> Cloud
+Act --> Cloud
+Policy .-> Gate
+@enduml
+----
+
+各组件职责如下:
+
+* **Agent 循环** - 理解用户目标, 依据当前界面状态决定下一步动作, 并判断任务是否完成
+* **工具选择** - 在 API, CLI, MCP, Browser Use 与 Computer Use 之间选择最合适的通道
+* **computer-use 插件与 MCP Server** - 将桌面感知与输入动作封装为智能体可调用的工具
+* **感知层** - 优先读取辅助功能树, 需要视觉判断时截取屏幕
+* **动作层** - 执行点击, 输入, 按键, 滚动, 拖动等界面操作
+* **权限闸门** - 在控制应用前按权限策略请求批准, 拒绝规则优先于自动或已保存的审批
+* **执行环境** - 本地会话操作本机应用; 云会话操作云沙盒中的桌面与浏览器
+
+NOTE: 官方文档指出, 本地会话中 Copilot 尽可能在后台与应用程序交互, 用户可继续在其他应用工作. 在 Windows 上, 它只在需要时将目标应用切到前台, 完成后还原之前的活动窗口.
+
+==== 本地会话与云会话
+
+[cols="1,2,3"]
+|===
+| 维度 | 本地会话 | 云会话
+
+| 执行位置
+| 用户计算机上的桌面应用
+| GitHub 托管的隔离 Linux 沙盒, 含桌面与预装浏览器
+
+| 默认状态
+| 默认关闭, 需显式启用
+| 默认开启; 企业禁用后不可用
+
+| 权限控制
+| 遵循所在客户端的工具权限设置, 可按应用审批
+| 工具权限控制不可用, `/computer` 命令不可用
+
+| 隔离范围
+| 可访问本机应用, 文件与已登录账号
+| 与用户计算机隔离, 不能读写本机文件
+
+| 可用客户端
+| Copilot CLI, GitHub Copilot app 的本地会话
+| GitHub Copilot app, VS Code, GitHub 网站, GitHub Mobile 等支持云会话的客户端
+
+| 人工介入
+| 通过审批闸门与中断快捷键
+| 可在 app 中观看云计算机桌面, 并点击接管控制
+|===
+
+==== 感知-决策-执行闭环
+
+[plantuml, "Computer Use 单步执行时序", format=png]
+----
+@startuml
+actor 开发者 as User
+participant "Copilot Agent" as Agent
+participant "权限闸门" as Gate
+participant "Computer Use" as CU
+participant "目标应用" as App
+
+User -> Agent: 描述目标, 应用与约束
+Agent -> CU: 请求观察目标应用
+CU -> App: 读取辅助功能树
+App --> CU: 控件层级与属性
+CU -> App: 按需截取屏幕
+App --> CU: 截图
+CU --> Agent: 界面快照
+Agent -> Gate: 请求执行动作(点击 / 输入)
+Gate -> User: 请求批准
+User --> Gate: Allow / Always allow / Deny
+Gate -> CU: 放行
+CU -> App: 执行动作
+App --> CU: 界面状态变化
+CU --> Agent: 新的界面快照
+Agent -> Agent: 判断任务是否完成
+Agent --> User: 返回结果或继续下一轮
+@enduml
+----
+
+. **观察** - 读取目标应用的可访问内容与视觉上下文, 形成当前界面快照
+. **决策** - 模型结合用户目标与界面快照, 选择下一步动作或判定完成
+. **审批** - 按当前工具权限设置, 在控制应用前请求用户批准或复用已保存的审批
+. **执行** - 通过动作层点击控件, 输入文本, 按键, 滚动或拖动
+. **反馈** - 重新观察界面状态, 确认动作结果; 未完成则进入下一轮循环
+. **中断** - 动作异常时随时打断: CLI 连按两次 `Esc`, app 点击 **Stop** 或按 `Esc`
+
+=== 使用方式
+
+本地会话可通过 GitHub Copilot CLI 与 GitHub Copilot app 使用 Computer Use; 云会话还可在支持云会话的其他客户端中使用. 提示词应描述**期望结果, 涉及的应用和重要约束**, 而不是逐步操作指令.
+
+[source,text]
+----
+Open APP_NAME and summarize the status information shown in the main window.
+Do not change any values or submit any forms.
+----
+
+将 `APP_NAME` 替换为已安装的应用名称. 上述提示明确要求只读, 适合先验证能力与界面理解是否可靠.
+
+==== GitHub Copilot CLI
+
+在交互式会话中:
+
+[source,text]
+----
+/computer show
+/computer on
+
+Open APP_NAME and summarize the status information shown in the main window.
+----
+
+[cols="1,3"]
+|===
+| 命令 | 作用
+
+| `/computer show`
+| 查看 computer-use 插件, MCP server 与关联技能是否启用
+
+| `/computer on`
+| 启用并保存本地偏好; 若企业策略禁用则报告被托管设置阻止
+
+| `/computer off`
+| 关闭 Computer Use
+
+| `/permissions show`
+| 查看当前权限模式, 判断控制应用前是否需要审批
+
+| `/plugin`
+| 检查捆绑的 `computer-use` 插件是否启用
+
+| `/mcp list`
+| 检查 Computer Use 的 MCP server 是否已连接
+|===
+
+启用后, Computer Use 遵循当前权限模式. 审批提示出现时, 选择 **Allow** 仅在当前会话放行, 选择 **Always allow** 会将批准保存到本地, 选择拒绝或取消则阻止本次操作. 已为应用选择 **Always allow** 时, 同一台计算机上的 Copilot CLI 与 Copilot app 共享该批准; 配置的拒绝规则仍然优先.
+
+==== GitHub Copilot app
+
+本地会话的启用步骤:
+
+. 打开 GitHub Copilot app 的设置
+. 在侧边栏选择 **Computer Use**
+. 打开 **Enable Computer Use**
+. 在 macOS 上, 于 **Prerequisites** 中授予 **Accessibility** 与 **Screen Recording** 权限; 未检测到变更时点击 **Check again**
+. 也可以在本地会话输入 `/computer on`; 使用 `/computer show` 查看状态; 使用 `/computer off` 关闭
+
+使用中的权限与审查:
+
+* 工具权限在 app 设置的 **Sessions** 中调整; 可选择 **Allow**, **Always allow**, 拒绝或取消
+* 在设置 **Computer Use** 的 **Always allowed apps** 中删除已保存批准; 该操作不会撤销运行中会话已获得的访问权限, 需结束会话来回收
+* 中断操作可点击 **Stop** 或按 `Esc`
+
+云会话的使用步骤:
+
+. 新建会话, 在 **Environment** 下拉菜单选择 **Cloud**
+. 直接要求 Copilot 使用 Computer Use, 例如让其运行仓库中的应用并在浏览器中验证
+. 打开云会话后, 侧边栏底部显示 Cloud Computer 实时预览; 点击可进入侧边面板, 也可展开全屏
+. 需要介入时, 悬停在云计算机屏幕上并点击 **Take control**; 返回观看点击 **Release control** 或按 `Esc`
+
+[source,text]
+----
+Run the app in this repository, then use computer use to open it in the browser
+and check that it works as expected. Fix any problems you find.
+----
+
+==== 权限与安全控制
+
+Computer Use 的权限由多层机制共同约束:
+
+[cols="1,3"]
+|===
+| 控制层 | 说明
+
+| 企业策略
+| 管理员通过托管设置 `features.computerUse` 控制是否允许启用; 本地启用无法覆盖企业策略
+
+| 本地开关
+| 本地会话默认关闭; 云会话默认开启, 但企业禁用后在云会话中同样不可用
+
+| 工具权限
+| 每个 Copilot 客户端独立配置; 决定控制应用前是自动放行还是请求批准
+
+| 单应用审批
+| 按目标应用审批; `Always allow` 保存在本地, 同时作用于同机 CLI 与 app
+
+| 拒绝规则
+| 已配置的 deny 规则优先于自动批准与已保存的审批
+
+| 会话中断
+| CLI 连按两次 `Esc`; app 点击 **Stop** 或按 `Esc`; 云会话可随时接管控制
+|===
+
+[WARNING]
+====
+Computer Use 能跨桌面应用自动执行操作, 也带来安全风险. 含糊的指令或屏幕上出现的意外内容可能导致非预期操作, 影响设备, 数据或已连接账号.
+
+* 仅在愿意把窗口可见内容作为上下文提供给 Copilot 的应用与任务中使用
+* 谨慎选择 **Always allow**; 不要为包含敏感信息或支持高影响操作的应用程序保存永久批准
+* 允许修改数据或可能影响他人的操作前, 仔细检查目标应用, 请求的权限与预期结果
+* 应用窗口可能显示他人敏感信息; 使用前评估可见内容的敏感级别
+====
+
+==== 限制与兼容性
+
+Computer Use 目前处于公开预览阶段, 支持范围与行为可能变化:
+
+[cols="1,3"]
+|===
+| 平台 | 说明
+
+| macOS
+| 需授予 **Accessibility** 与 **Screen Recording** 权限; 权限未生效时检查 Prerequisites 状态
+
+| Windows
+| 尽可能后台交互; 需要时将目标应用切到前台, 完成后还原之前的活动窗口
+
+| Linux
+| 需要图形桌面会话, 无法通过 SSH 或无显示的会话使用; 不适用于 Alpine 等 musl 发行版; 会打开桌面无障碍设置且结束后不恢复; Wayland 会话中由 Computer Use 启动的应用运行在 XWayland, 对已打开的原生 Wayland 窗口控制有限; 不要以 root 运行
+
+| 云会话
+| 运行在 GitHub 托管的 Linux 沙盒中, 含桌面与预装浏览器; 支持云会话的 Copilot 客户端均可使用
+|===
+
+其他边界与风险:
+
+* **界面不稳定** - 界面可能随应用版本, 操作系统和窗口状态变化, 导致选错控件, 在错误位置输入或难以处理非标准与动态控件
+* **时序敏感** - 等待时间或窗口状态变化可能使结果不同, 造成重复动作或任务无法继续
+* **非结构化输出** - 操作结果以界面状态呈现, 校验成本高于 API 与命令行
+* **Linux root 风险** - 以 root 运行时, Computer Use 启动 Chromium 系浏览器(如 Chrome, Edge)会关闭沙盒, 降低对恶意网页内容的防护
+* **GNOME 交互授权** - 较新版本的 GNOME 在首次输入时会请求允许远程交互, 需要手动开启 **Allow Remote Interaction** 并点击 **Share**
+
+=== 最佳实践与注意事项
+
+==== 最佳实践
+
+* **先选更直接的工具** - API, CLI, MCP server 或 Browser Use 能完成的任务, 不要交给 Computer Use
+* **明确目标与边界** - 提示中写清期望结果, 应用名称, 只读约束和禁止操作, 例如 "不要修改任何值, 不要提交表单"
+* **从只读任务开始** - 先验证界面识别与结果准确性, 再逐步放开写操作
+* **保持最小权限** - 按应用逐次审批, 避免对敏感系统或高影响操作选择 **Always allow**
+* **关键动作人工确认** - 涉及数据修改, 对外发送, 支付或权限变更时, 在审批与结果检查环节保持人在环中
+* **优先使用云沙盒做试验** - 在不希望接触本机数据或环境时, 使用云会话, 并利用接管控制进行人工排查
+* **随时准备中断** - 发现动作偏离预期立即打断, 检查请求的应用与操作后再继续
+
+==== 常见误区
+
+* **把 Computer Use 当作默认工具** - 它面向视觉界面交互, 是 API, CLI, MCP 与 Browser Use 之后的兜底手段
+* **以为本地默认开启** - 本地会话必须显式启用; 云会话才默认开启
+* **以为本地开关可以覆盖企业策略** - 组织禁用后, 本地启用会被托管设置阻止
+* **混淆 Computer Use 与 Browser Use** - 前者操作桌面应用, 后者通过浏览器扩展操作网页; 在 app 中启用 Browser Use 前需先启用 Computer Use
+* **以为云会话能访问本机** - 云会话的 Computer Use 只操作沙盒内的桌面应用与浏览器, 看不到本机文件
+* **以为界面理解一定准确** - 动态界面, 时序变化和非标准控件都可能引发错误动作, 结果必须人工复核
+
+=== 总结
+
+* Computer Use 让 Copilot 通过辅助功能树与截图理解桌面界面, 并以鼠标键盘动作完成 GUI 工作流
+* 其本质是**感知-决策-审批-执行-反馈**的智能体闭环, 以插件, MCP server 与关联技能接入 Copilot
+* 本地会话默认关闭并按应用审批, 云会话运行在 GitHub 托管的隔离 Linux 沙盒中并默认开启
+* 企业策略, 工具权限, 拒绝规则与中断机制构成多层安全边界, 但无法替代人工判断
+* 能用 API, CLI, MCP 或 Browser Use 完成的任务优先使用更直接的通道, 将 Computer Use 留给没有接口的图形界面场景

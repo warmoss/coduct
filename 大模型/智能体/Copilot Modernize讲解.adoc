@@ -1,0 +1,418 @@
+[[copilot-modernize]]
+== Copilot Modernize讲解
+
+GitHub Copilot modernization(通常简称 Copilot Modernize) 是 GitHub Copilot 面向**应用现代化**的智能体化解决方案. 它通过 IDE 扩展与 Modernize CLI 两个入口, 将评估, 规划, 代码改造, 构建修复, CVE 修复, 测试验证, 容器化与 Azure 部署串联为端到端工作流, 支持 Java, .NET, C++, JavaScript/TypeScript 与 Python 等技术栈.
+
+参考: <<大模型/智能体/Agent Instructions讲解.adoc#, Agent Instructions讲解>>, <<大模型/智能体/skills写作指南.adoc#, skills写作指南>>, <<大模型/智能体/大模型MCP原理讲解.adoc#, 大模型MCP原理讲解>>, <<大模型/superpowers原理讲解.adoc#, superpowers原理讲解>>
+
+=== 什么是 Copilot Modernize
+
+Copilot Modernize:: GitHub Copilot modernization, GitHub Copilot 的应用现代化能力, 以代理方式完成运行时, 框架和依赖升级, 以及面向 Azure 的迁移, 容器化与部署.
+Modernization agent:: 现代化智能体, 通过 Modernize CLI 交付, 面向架构师和应用负责人, 负责多应用, 多仓库的评估, 规划与执行编排.
+Scenario:: 场景, 一类受管的升级或迁移工作流, 例如 .NET 版本升级, SDK-style 转换, npm 依赖升级.
+Skill:: 技能, 以 `SKILL.md` 和配套资源封装特定迁移知识的最小单元, 分为预定义任务与自定义技能.
+Predefined task:: 预定义任务, Microsoft 内置的常见迁移场景技能, 例如把数据库连接从密码认证改为托管标识, 把 AWS S3 迁移到 Azure Blob Storage.
+Flow mode:: 流程模式, 控制代理在阶段边界是否暂停等待人工确认, 分为 Guided 与 Automatic 两种.
+
+其核心定位不是"一键生成迁移代码", 而是一条**受约束的工程流水线**:
+
+* **确定性工具承担改造, 大模型负责编排** - 代码重写, 构建, 测试, 漏洞扫描由可复现的工具执行, 大模型只负责决策, 调用与修复
+* **产物落盘, 状态可续跑** - 评估报告, 计划与任务列表以 Markdown/JSON 形式写入仓库, 可审查, 可回滚, 可跨会话继续
+* **人在环中** - 每条建议透明, 每处改动可评审, 每个步骤有验证; 关键节点由开发者确认
+
+=== 为什么需要 Copilot Modernize
+
+企业技术栈升级与上云通常面临四个系统性问题:
+
+* **升级维度多** - 运行时, 框架, 依赖, API, 配置与 CI/CD 相互牵连, 例如 JDK 升级往往连带 Spring Boot 与 `javax` 到 `jakarta` 的迁移
+* **迁移链路长** - 从评估, 规划, 代码改造, 验证到容器化, 部署, 环节多且缺少统一编排
+* **组织知识难复用** - 迁移经验停留在个人或单次代码提交中, 难以沉淀为团队标准
+* **纯大模型改造不可控** - 缺少确定性重写与构建, 测试验证, 生成结果难以保证可编译, 可运行
+
+Copilot Modernize 的答案是把上述环节固化为 **Assess -> Plan -> Execute** 的受管流程, 并用技能与规则书承载组织知识.
+
+=== 整体架构
+
+整套能力由**互补的两层**构成:
+
+* **IDE 层** - VS Code 扩展 `vscjava.migrate-java-to-azure`, IntelliJ 插件, Visual Studio 扩展等, 以侧边栏加 Copilot Chat Agent Mode 的方式, 面向开发者做单应用的交互式升级与迁移
+* **CLI 层** - Modernize CLI, 提供交互式 TUI 与非交互模式, 面向多仓库批量评估, 批量计划, CI/CD 集成, 并可把任务委托给云端代理并行执行
+
+[plantuml, "Copilot Modernize 整体架构", format=png]
+----
+@startuml
+skinparam componentStyle rectangle
+
+actor "开发者 / 架构师" as User
+
+package "IDE 层" {
+  [Copilot Modernize 扩展\n(VS Code / IntelliJ / Visual Studio)] as IDE
+  [Copilot Chat\nAgent Mode] as Chat
+}
+
+package "CLI 层" {
+  [Modernize CLI\n(TUI / 非交互模式)] as CLI
+  [GitHub Copilot CLI\n插件] as Plugin
+}
+
+package "编排层" {
+  [Coordinator\n评估 / 规划 / 执行协调] as Coord
+  [专用 Agent\n构建 / CVE / 测试 / 校验] as Agents
+}
+
+package "确定性工具" {
+  [AppCAT\n云就绪评估] as AppCAT
+  [OpenRewrite\n代码重写] as OR
+  [Maven / Gradle / dotnet / npm] as Build
+  [CVE 扫描] as CVE
+  [Git / Docker / IaC] as Ops
+}
+
+database "仓库内状态目录\n.github/modernize" as State
+
+User --> IDE
+User --> CLI
+User --> Plugin
+IDE --> Chat
+Chat --> Coord
+CLI --> Coord
+Plugin --> Coord
+Coord --> Agents
+Coord --> AppCAT
+Coord --> OR
+Coord --> Build
+Coord --> CVE
+Coord --> Ops
+Coord --> State
+Agents --> State
+@enduml
+----
+
+各组件职责如下:
+
+* **Coordinator** - 划分评估, 规划, 执行阶段, 维护上下文并串联任务
+* **专用 Agent** - 处理构建修复, CVE 修复, 单元测试生成等专项工作
+* **确定性工具** - 执行分析与改写, 输出可审计的日志和报告
+* **状态目录** - 保存评估报告, 计划, 任务列表与进度, 是续跑和团队协作的载体
+
+=== 支持的语言与场景
+
+[cols="1,4"]
+|===
+| 技术栈 | 支持的场景
+
+| Java
+| JDK 升级至 11, 17, 21 或 25; Spring Boot 升级至 4.0; Spring Framework 升级至 7.x; Java EE 迁移至 Jakarta EE(至 11); Azure SDK 与 JUnit 升级; 指定第三方依赖升级; 云就绪评估与 Azure 迁移
+
+| .NET
+| .NET Framework, .NET Core, .NET 5+ 升级至 .NET 8/9/10; SDK-style 项目转换; Newtonsoft.Json 迁移至 System.Text.Json; SqlClient 升级; Azure Functions 进程内模型迁移至隔离模型; Aspire 集成; Web Forms 迁移至 Blazor; Azure 迁移
+
+| C++
+| MSBuild(`.sln`, `.vcxproj`)与 CMake 项目升级到新版 MSVC Build Tools, 并修复升级引起的编译问题
+
+| JavaScript/TypeScript
+| npm 依赖升级(适配 npm, pnpm, yarn); TypeScript 编译器升级(如至版本 7); 修复升级带来的破坏性变更
+
+| Python
+| Semantic Kernel 或 AutoGen 应用迁移至 Microsoft Agent Framework
+
+| 语言无关
+| 容器化(Dockerfile 与镜像构建), 部署到 Azure, 生成基础设施即代码与 CI/CD 流水线
+|===
+
+=== 核心机制
+
+==== 大模型编排与确定性工具协作
+
+代理负责理解目标, 分析代码与决策, 具体改造交给确定性工具:
+
+[cols="1,3"]
+|===
+| 工具 | 作用
+
+| AppCAT
+| 评估 Java 应用的云就绪性, 输出按领域分类的问题报告与修复建议
+
+| OpenRewrite
+| 按配方执行 Java 代码, 配置与依赖的确定性重写, 例如 `javax` 到 `jakarta` 命名空间迁移
+
+| 构建验证
+| 调用 Maven, Gradle, dotnet, npm 等命令, 逐步修复编译失败
+
+| CVE 扫描
+| 升级后扫描依赖漏洞并自动升级受影响的依赖
+
+| 单元测试
+| 迁移已有测试, 按需生成新测试, 并迭代修复失败用例
+
+| 一致性 / 完整性校验
+| 检查改造后的行为一致性与遗漏的迁移项
+|===
+
+部分能力也以工具形式直接暴露在 Copilot Chat 中, 通过 `#` 前缀调用:
+
+[source,text]
+----
+Check if there's any CVE issues in this Java project using #appmod-validate-cves-for-java
+Generate unit tests for this Java project using #appmod-generate-tests-for-java
+----
+
+==== 结构化产物与状态管理
+
+所有中间产物都保存在仓库内, 典型目录结构如下:
+
+[source,text]
+----
+<repo>/
+├── .github/
+│   ├── modernize/
+│   │   ├── assessment/                 # 评估报告, 含 JSON / Markdown / HTML
+│   │   ├── {plan-name}/
+│   │   │   ├── plan.md                 # 现代化计划
+│   │   │   └── tasks.json              # 可执行任务列表(也可能位于 .metadata 子目录)
+│   │   ├── config.json                 # 仓库级配置
+│   │   └── repos.json                  # 多仓库清单
+│   └── skills/                         # 自定义技能
+│       └── <skill-name>/
+│           ├── SKILL.md
+│           └── references/             # 技能引用的资源文件
+└── ...
+----
+
+Java 升级计划 `plan.md` 通常包含以下章节, 是人工审查的重点:
+
+* **Available Tools** - 检测到的 JDK 与构建工具
+* **Guidelines** - 用户指定的约束, 例如构建参数与编码规范
+* **Options** - 工作分支与是否执行测试
+* **Upgrade Goals** - 各组件源版本与目标版本
+* **Technology Stack** - 依赖兼容性分析与不兼容原因
+* **Derived Upgrades** - 由主目标派生的附加升级
+* **Impact Analysis** - 依赖, 源码, 配置, CI/CD 变更与风险评估
+* **Upgrade Steps** - 有序升级步骤及验证标准
+
+.NET 升级代理使用 `.github/upgrades/{scenarioId}/` 保存状态:
+
+[cols="1,3"]
+|===
+| 文件 | 作用
+
+| `assessment.md`
+| 解决方案分析
+
+| `upgrade-options.md`
+| 已确认的升级决策
+
+| `plan.md`
+| 有序任务计划
+
+| `tasks.md`
+| 实时进度看板
+
+| `scenario-instructions.md`
+| 代理持久记忆, 含偏好, 决策和自定义指令
+
+| `tasks/{taskId}/task.md`
+| 单任务范围与上下文
+
+| `tasks/{taskId}/progress-details.md`
+| 单任务执行记录
+|===
+
+NOTE: 状态全部保存在仓库目录中, 因此可以关闭 IDE, 切换会话, 甚至跨环境继续(例如在 VS Code 开始, 在 Visual Studio 续跑). 建议把状态目录提交到分支, 便于备份与团队查看进度.
+
+==== 阶段控制与人工确认
+
+代理提供两种流程模式:
+
+* **Automatic** - 连续执行所有阶段, 仅在真正阻塞时停止, 适合经验丰富的用户和简单升级
+* **Guided** - 在每个阶段边界暂停, 等待审查评估, 计划和任务后再继续, 适合首次使用和复杂方案
+
+执行过程中可随时说 `pause` 或 `continue` 切换. 计划文件 `plan.md` 与 `tasks.json` 均可手工编辑, 例如补充升级目标, 禁止使用的方案, 内部库兼容性信息或构建命令参数.
+
+执行阶段会先创建分支, 按任务顺序修改代码并在每一步做构建校验, 每个阶段都会产生 Git 提交, 便于回滚与评审. 遇到代理无法自行修复的问题, 人工介入的修改会被学习并在后续复用.
+
+.NET 解决方案升级在评估阶段还会推荐升级策略:
+
+[cols="1,2,3"]
+|===
+| 策略 | 适用场景 | 说明
+
+| Bottom-up
+| 依赖图很深的大型解决方案
+| 先升级叶子项目, 再逐层向上
+
+| Top-down
+| 希望尽快看到主应用反馈
+| 先升级应用项目, 再修复依赖
+
+| All-at-once
+| 小型简单解决方案
+| 一次性升级所有项目
+|===
+
+==== 技能扩展机制
+
+自定义技能用于固化组织知识, 例如内部库升级, 配置更新与编码规范:
+
+. 在 GitHub Copilot modernization 面板的 **TASKS** 区域选择 **Create a Custom Skill**
+. 填写 `SKILL.md` 中的技能名称, 描述和内容
+. 通过 **Add Resources** 添加文件, 文件夹或 Git commit diff 作为参考资源
+. 资源文件保存在 `.github/skills/<skill-name>/`, 需在技能内容中按名称引用
+
+可以通过 **Copy to My Skills** 从 Microsoft 预定义任务复制一份再修改; 分享技能只需复制 `.github/skills/<skill-name>/` 目录. 旧版本存放在 `.github/appmod/custom-tasks/` 的自定义任务会在首次加载时自动迁移.
+
+Modernize CLI 还支持**规则书(Rulebook)**: 将组织策略 Markdown 文件转换为 `charter.md`, `targets.md`, `policies.md` 并发布到中央仓库, 生成计划时自动拉取并输出 `rulebook-compliance.md` 合规报告.
+
+==== 验证闭环
+
+改造完成后, 代理进入验证与修复循环, 包含五个环节:
+
+. **Validate-CVEs** - 扫描当前依赖并修复 CVE
+. **Build-Project** - 解决构建错误
+. **Consistency-Validation** - 分析功能一致性
+. **Run-Test** - 运行单元测试, 自动生成修复计划并迭代修复失败
+. **Completeness-Validation** - 捕获初次改造遗漏的迁移项
+
+全部通过后生成 `summary.md`, 包含执行摘要, 升级前后对比, 构建与测试结果, 遗留限制与后续建议.
+
+=== 工作流程
+
+[plantuml, "Copilot Modernize 工作流程", format=png]
+----
+@startuml
+start
+:选择入口\n(IDE 扩展 / Modernize CLI);
+:评估 Assess\n分析代码, 配置与依赖;
+:生成评估报告\nassessment;
+:确认目标与策略\n(Guided / Automatic);
+:生成计划\nplan.md / tasks.json;
+if (计划符合预期?) then (否)
+  :编辑 plan.md / tasks.json;
+endif
+:执行 Execute\n逐任务改造与构建验证;
+:验证与修复\nCVE / 构建 / 测试 / 一致性 / 完整性;
+:生成 summary.md;
+:审查变更并提交 PR;
+stop
+@enduml
+----
+
+. **启动** - 在 IDE 中打开现代化面板, 或在聊天中直接描述目标, 或在终端运行 `modernize`
+. **评估(Assess)** - 分析项目结构, 依赖和代码模式, AppCAT 生成云就绪问题报告
+. **规划(Plan)** - 生成 `plan.md` 与 `tasks.json`; 由开发者审查并补充约束
+. **执行(Execute)** - 创建分支, 逐任务修改代码并做构建校验, 更新 `progress.md` 或 `tasks.md`
+. **验证(Validate)** - 执行构建, CVE, 测试, 一致性与完整性校验, 自动修复失败
+. **收尾** - 生成 `summary.md`; 按需继续容器化, 生成 IaC, 部署到 Azure, 提交 PR 人工评审
+
+=== 使用方式
+
+==== IDE 中使用
+
+以 Java 项目为例, 前置条件包括可用的 GitHub Copilot 订阅, 最新版 VS Code(1.113 或更高)以及 `vscjava.migrate-java-to-azure` 扩展, 本地需要 Java 21 或更高版本和 Maven 或 Gradle:
+
+. 在侧边栏打开 **GitHub Copilot modernization** 面板
+. 选择 **Upgrade Java Runtime & Frameworks** 启动运行时与框架升级
+. 选择目标版本, 审查并编辑 `plan.md`, 确认后开始执行
+. 在 Copilot Chat 中继续确认工具调用, 查看 `progress.md` 与 `summary.md`
+
+除面板入口外, 也可以直接在 Copilot Chat 中使用自然语言触发:
+
+[source,text]
+----
+Upgrade my Java project to Java 21
+Upgrade to Spring Boot 4.0
+Convert to SDK-style
+Migrate my Web Forms app to Blazor
+Upgrade all dependencies in this project
+----
+
+不同 IDE 的触发方式:
+
+[cols="1,3"]
+|===
+| 环境 | 启动方式
+
+| Visual Studio
+| 右键解决方案或项目选择 Modernize, 或在 Copilot Chat 输入 `@Modernize`
+
+| Visual Studio Code
+| 在 Copilot Chat 输入 `@upgrade`, 或通过现代化面板选择任务
+
+| GitHub Copilot CLI
+| 输入 `@upgrade` 加升级或迁移请求
+
+| GitHub Copilot app
+| 在 Agent 选择器中选择 `Upgrade`
+|===
+
+==== Modernize CLI
+
+Modernize CLI 适合批量处理多仓库, 接入 CI/CD 或进行无头自动化. 在 Windows 上可用 PowerShell 安装:
+
+[source,powershell]
+----
+iex (irm 'https://raw.githubusercontent.com/microsoft/modernize-cli/main/scripts/install.ps1')
+modernize --version
+----
+
+常用命令:
+
+[cols="1,3"]
+|===
+| 命令 | 作用
+
+| `modernize`
+| 启动交互式 TUI, 菜单驱动完成评估, 计划与执行
+
+| `modernize assess`
+| 评估一个或多个仓库, 输出报告, 可附带写入 GitHub Issue
+
+| `modernize plan create "<prompt>"`
+| 根据自然语言目标生成 `.github/modernize/{plan-name}/plan.md` 与 `tasks.json`
+
+| `modernize plan execute`
+| 按计划逐任务执行并验证
+
+| `modernize upgrade "<target>"`
+| 单命令完成计划与执行, 例如 `modernize upgrade "Java 21"`
+|===
+
+示例:
+
+[source,shell]
+----
+modernize assess --source . --format markdown
+modernize plan create "upgrade to Spring Boot 4" --plan-name spring-boot-upgrade
+modernize plan execute --plan-name spring-boot-upgrade
+modernize upgrade "Java 21" --source https://github.com/org/repo1 --source https://github.com/org/repo2
+modernize plan execute --plan-name spring-boot-upgrade --no-tty
+----
+
+CLI 支持多仓库清单 `.github/modernize/repos.json`, 也支持用 `--delegate cloud` 把评估或执行委托给云端代理. 配置优先级从高到低为: 环境变量, 用户配置(`~/.modernize/config.json`), 仓库配置(`.github/modernize/config.json`).
+
+=== 最佳实践与注意事项
+
+==== 最佳实践
+
+* **从干净工作区开始** - 先提交或暂存本地改动, 让代理创建独立分支并逐任务提交
+* **先审报告与计划, 再执行** - 核对目标版本与派生升级, 在 `plan.md` 的 Guidelines 中补充构建参数与禁止事项
+* **把组织知识沉淀为技能** - 用自定义技能统一内部库升级与编码规范, 随仓库版本化管理
+* **保留状态目录** - 将 `.github/modernize/` 或 `.github/upgrades/` 提交到分支, 便于审查与续跑
+* **验证不只看编译** - 结合构建, 单元测试, CVE, 一致性与完整性校验综合判断
+* **大范围迁移分两步** - 先用 CLI 批量评估多仓库, 再按应用分批执行计划
+
+==== 常见误区
+
+* **以为一键即可完成迁移** - 代理会在计划确认, 工具调用, 无法自动修复等节点暂停, 需要人工参与
+* **忽略单项目限制** - JavaScript/TypeScript 目前只处理检测到的首个 `package.json`, monorepo 需分别打开子项目
+* **忽略工具版本约束** - Java 扩展要求本地 JDK 21+, Gradle 仅支持 wrapper 5 及以上且不支持 Kotlin DSL
+* **误以为必须开通 Azure** - 只有部署资源到 Azure 时才需要 Azure 账户, 代码改造阶段不需要
+* **忽视模型选择** - 可通过模型选择器, `--model` 或 `MODERNIZE_MODEL` 切换模型, 复杂任务建议使用能力更强的模型
+* **忽视遥测开关** - VS Code 设置 `telemetry.telemetryLevel` 为 `off`, Copilot CLI 设置 `APPMOD_DISABLE_TELEMETRY=true`, Modernize CLI 设置 `MODERNIZE_COLLECT_TELEMETRY=false`
+
+=== 总结
+
+* Copilot Modernize 把应用现代化抽象为 **Assess -> Plan -> Execute -> Validate** 的受管闭环
+* 其本质是**确定性工具加大模型编排加人在环中**, 兼顾改造效率与结果可控
+* IDE 扩展与 Modernize CLI 互补, 前者面向单应用交互式改造, 后者面向多仓库批量处理与 CI/CD
+* 自定义技能与规则书是复用组织经验的关键, 仓库内状态目录是协作与续跑的基础

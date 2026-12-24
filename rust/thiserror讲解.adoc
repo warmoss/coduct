@@ -1,0 +1,508 @@
+[[thiserror-principles]]
+== thiserror讲解
+
+Rust 没有异常机制, 函数通过 `Result<T, E>` 表达可能失败, 调用方通过 `?` 传播错误. 这套机制的关键是错误类型 `E`: 它需要实现 `std::error::Error`, 既要提供人类可读的信息, 又要能串联底层原因. 手写这些实现并不复杂, 但每个错误类型都要重复实现 `Display`, `Error::source` 和若干 `From`, 字段一多就难以保持一致性. **thiserror** 把这项工作收敛为派生宏: 在结构体或枚举上声明错误消息与来源关系, 编译期生成标准库 trait 实现, 不引入运行时包装层. 本文基于最新稳定版 **2.0.24**, 从用法, 宏展开与工程实践三个层面讲解 thiserror.
+
+=== 是什么与为什么
+
+==== 是什么
+
+thiserror:: 为 `std::error::Error` 提供派生宏的 crate; 通过 `#[derive(Error)]` 生成 `Display`, `Error` 以及可选的 `From` 实现.
+
+Error trait:: Rust 标准库的 `std::error::Error`, 要求实现 `Debug` 与 `Display`, 并提供 `source()` 方法返回底层原因.
+
+错误来源链:: 从顶层错误沿 `source()` 逐层回溯到根因的链式结构; 日志系统和错误上报工具依靠它还原完整失败路径.
+
+派生宏:: 在编译期读取类型定义并生成代码的过程宏; thiserror 只在编译期工作, 不会出现在最终的类型签名或运行时调用中.
+
+==== 为什么需要
+
+如果不用 thiserror, 一个包含多种失败情况的错误类型通常需要手写以下代码, 并承担相应维护成本:
+
+* 为错误类型或每个变体匹配字段, 实现 `Display`
+* 实现 `Error::source`, 逐个变体返回底层错误
+* 为每种可转换的错误实现 `From`, 让 `?` 自动转换
+* 新增字段或变体时, 同步修改多处 `match` 分支
+
+这些代码机械且容易遗漏. 例如 `source()` 少返回一个字段, 错误链就会在日志中悄然断开.
+
+与其他方式对比:
+
+[cols="2,3,5"]
+|===
+| 对比项 | 手写实现 | thiserror
+
+| `Display`
+| 每个变体手写 `write!`
+| 用 `#[error("...")]` 声明模板
+
+| `source()`
+| 手写 `match` 并返回字段
+| 由 `#[source]` 或 `#[from]` 生成
+
+| `From`
+| 每个来源类型手写实现
+| 由 `#[from]` 生成
+
+| 维护成本
+| 新增变体需要同步修改多个位置
+| 消息与来源关系集中在类型定义处
+
+|===
+
+==== 与 anyhow 的分工
+
+**thiserror** 与 **anyhow** 经常一起出现, 但解决的问题不同:
+
+[cols="2,3,3"]
+|===
+| 维度 | thiserror | anyhow
+
+| 定位
+| 定义具体的错误类型
+| 在应用层统一收敛与上报错误
+
+| 错误表示
+| 自定义枚举或结构体
+| 类型擦除的 `anyhow::Error`
+
+| 匹配处理
+| 可以直接 `match` 变体
+| 不鼓励按具体类型分支处理
+
+| 典型场景
+| 公共库, SDK, 领域层
+| `main`, 服务入口, 后台任务
+
+|===
+
+经验法则是: **需要让调用方区分或处理的错误用 thiserror 建模, 只需要向上报告的错误用 anyhow 收敛**. 两者的边界通常放在应用入口或服务接口处.
+
+=== 快速上手
+
+在 `Cargo.toml` 中引入 thiserror:
+
+[source,toml]
+----
+[dependencies]
+thiserror = "2.0.24"
+----
+
+下面是一个配置加载错误, 覆盖文件读取失败, 数字解析失败和范围校验失败三种情况:
+
+[source,rust]
+----
+use std::fs;
+use std::io;
+use std::num::ParseIntError;
+use thiserror::Error;
+
+#[derive(Error, Debug)]                           // <1>
+pub enum ConfigError {
+    #[error("无法读取配置文件 {path}")]           // <2>
+    Read {
+        path: String,
+        #[source]                                // <3>
+        source: io::Error,
+    },
+
+    #[error("端口不是合法数字")]
+    ParsePort(#[from] ParseIntError),            // <4>
+
+    #[error("端口 {port} 超出范围, 合法范围是 {min}..={max}")]
+    PortOutOfRange { port: u32, min: u32, max: u32 },
+}
+
+pub struct Config {
+    pub port: u16,
+}
+
+pub fn load(path: &str) -> Result<Config, ConfigError> {
+    let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let port: u32 = text.trim().parse()?;
+    if port == 0 || port > u16::MAX as u32 {
+        return Err(ConfigError::PortOutOfRange {
+            port,
+            min: 1,
+            max: u16::MAX as u32,
+        });
+    }
+    Ok(Config { port: port as u16 })
+}
+----
+<1> `Error` trait 要求实现 `Debug`, 因此要一并派生 `Debug`
+<2> `#[error("...")]` 生成 `Display`, 模板中可以直接引用字段
+<3> `#[source]` 把字段标记为底层原因; 字段名恰为 `source` 时可以省略, 显式标注更清晰
+<4> `#[from]` 生成 `From<ParseIntError>`, 让 `parse()?` 可以直接转换, 并隐含把字段作为 `source`
+
+`load` 展示了三种失败情况的处理方式:
+
+* `io::Error` 来自 `read_to_string`, 通过 `map_err` 构造 `Read` 变体, 保留出错的路径
+* `ParseIntError` 通过 `#[from]` 自动转换, 直接使用 `?`
+* 范围错误不携带底层错误, 只保留端口值与合法范围
+
+错误链可以沿 `source()` 手动遍历:
+
+[source,rust]
+----
+use std::error::Error;
+
+fn print_error_chain(err: &dyn Error) {
+    println!("{err}");
+    let mut source = err.source();
+    while let Some(cause) = source {
+        println!("  caused by: {cause}");
+        source = cause.source();
+    }
+}
+----
+
+顶层错误输出面向用户的消息, 后续每层输出底层原因. 这也是日志系统, 错误上报平台和 anyhow 打印错误时的基本思路.
+
+=== 核心属性
+
+==== #[error(...)]: 定义 Display
+
+`#[error("...")]` 为结构体或枚举变体生成 `Display` 实现. 错误类型可以是枚举, 具名结构体, 元组结构体或单元结构体; 消息模板写在结构体或枚举的每个变体上. 模板支持 Rust 格式化语法, 并针对错误字段提供了简写:
+
+* `{var}` 展开为 `self.var` 的 `Display`
+* `{0}` 展开为 `self.0` 的 `Display`
+* `{var:?}` 展开为 `self.var` 的 `Debug`
+* `{0:?}` 展开为 `self.0` 的 `Debug`
+
+[source,rust]
+----
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum ParseError {
+    #[error("缺少字段 {field}")]
+    MissingField { field: String },
+
+    #[error("期望 {expected}, 实际 {found:?}")]
+    UnexpectedToken { expected: &'static str, found: String },
+
+    #[error("索引 {index} 越界, 当前长度为 {}", .len)]
+    OutOfBounds { index: usize, len: usize },
+
+    #[error("值 {value} 必须小于 {max}", max = u16::MAX)]
+    TooLarge { value: u16 },
+}
+----
+
+除字段简写外, 逗号之后可以写任意格式化参数; 参数中引用结构体或枚举字段时, 命名字段写作 `.field`, 元组字段写作 `.0`. 上例中的 `.len` 与 `max = u16::MAX` 都属于这种用法.
+
+格式字符串中引用了不存在的字段, 或字段类型不满足对应的格式化 trait, 都会在编译期报错.
+
+==== #[from]: 自动实现 From 并关联来源
+
+`#[from]` 为来源类型生成 `From` 实现, 同时把该字段作为 `Error::source()` 的返回值:
+
+[source,rust]
+----
+use std::io;
+use std::num::ParseIntError;
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum ServiceError {
+    #[error("IO 操作失败")]
+    Io(#[from] io::Error),
+
+    #[error("数据格式错误")]
+    Format(#[from] ParseIntError),
+}
+
+pub fn build(input: &str) -> Result<u32, ServiceError> {
+    let text = std::fs::read_to_string(input)?;
+    let value = text.trim().parse()?;
+    Ok(value)
+}
+----
+
+使用 `#[from]` 时需要留意以下约束:
+
+* 使用 `#[from]` 的变体只能包含源错误字段, 不能再附加 `path`, `id` 等上下文字段, 但可以附带 `Backtrace`
+* 同一个源类型只能在枚举中的一个变体上使用 `#[from]`, 否则会生成重复的 `From` 实现, 触发编译错误
+* `#[from]` 已经隐含 `#[source]`, 不需要重复标注
+* 若同一类底层错误在不同位置需要不同上下文, 应改用 `#[source]` 加手动构造
+
+==== #[source]: 保留上下文并关联来源
+
+当错误需要同时携带业务上下文和底层原因时, 用普通字段保存上下文, 再用 `#[source]` 标记原因字段:
+
+[source,rust]
+----
+use std::io;
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+#[error("保存快照失败")]
+pub struct SaveError {
+    #[source]
+    source: io::Error,
+}
+----
+
+字段名为 `source` 时, thiserror 会自动识别为来源, 不需要 `#[source]`; 但显式写出能让意图更清楚. 该字段必须具备 `std::error::Error + 'static` 约束, 或者能够解引用为 `dyn Error`, `anyhow::Error` 就属于后一种.
+
+==== #[error(transparent)]: 透传底层错误
+
+`#[error(transparent)]` 不生成新的消息, 而是把 `Display` 和 `source()` 直接转发给底层错误. 它适合两种场景:
+
+* 定义不透明的公共错误包装, 隐藏内部错误表示
+* 为枚举提供一个兜底变体, 直接透传其他库的错误
+
+[source,rust]
+----
+use std::io;
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+enum ErrorRepr {
+    #[error("配置项 {0} 不存在")]
+    Missing(String),
+
+    #[error("读取配置失败")]
+    Io(#[from] io::Error),
+}
+
+#[derive(Error, Debug)]
+#[error(transparent)]
+pub struct PublicError(#[from] ErrorRepr);
+----
+
+`PublicError` 的消息和来源链完全来自 `ErrorRepr`. 这样内部枚举可以自由增删变体, 只通过访问器暴露需要公开的信息, 避免公共 API 与内部实现耦合.
+
+作为一个兜底变体时, 也可以写成:
+
+[source,rust]
+----
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum AppError {
+    #[error("业务规则校验失败: {0}")]
+    Domain(String),
+
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+----
+
+`#[error(transparent)]` 只能包裹单个错误字段, 也不能再添加自己的消息. 如果需要补充上下文, 应使用普通变体加 `#[source]`.
+
+==== 属性速查
+
+[cols="2,4,5"]
+|===
+| 属性 | 作用 | 关键约束
+
+| `#[error("...")]`
+| 为结构体或枚举变体生成 `Display`
+| 枚举每个变体都需要消息或 `transparent`
+
+| `#[from]`
+| 生成 `From<T>`, 并把字段作为 `source`
+| 变体只能包含源错误, 可选附带 `Backtrace`; 同一类型不能重复转换
+
+| `#[source]`
+| 把字段暴露为 `Error::source()`
+| 字段类型需实现 `Error` 或可解引用为 `dyn Error`, 且为 `'static`
+
+| `#[error(transparent)]`
+| 转发底层错误的 `Display` 与 `source`
+| 只能包裹单个错误字段, 不能附加消息
+
+| `#[backtrace]`
+| 转发来源错误通过 `provide()` 提供的 backtrace
+| 依赖 nightly 的 `Error::provide`, 稳定版项目慎用
+
+|===
+
+=== 核心原理
+
+==== 派生宏生成什么
+
+`#[derive(Error)]` 是过程宏. 编译器展开类型定义时, 它解析结构体, 枚举和字段上的属性, 然后生成三部分代码:
+
+* `Display` 实现: 根据 `#[error("...")]` 模板和字段插值生成 `fmt`
+* `std::error::Error` 实现: 根据 `#[source]`, `#[from]` 或名为 `source` 的字段生成 `source()`
+* `From` 实现: 仅在字段标注 `#[from]` 时生成
+
+以快速上手中的 `ConfigError` 为例, 简化后的展开结果大致如下:
+
+[source,rust]
+----
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { path, .. } => write!(f, "无法读取配置文件 {path}"),
+            Self::ParsePort(_) => write!(f, "端口不是合法数字"),
+            Self::PortOutOfRange { port, min, max } => {
+                write!(f, "端口 {port} 超出范围, 合法范围是 {min}..={max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            Self::ParsePort(source) => Some(source),
+            Self::PortOutOfRange { .. } => None,
+        }
+    }
+}
+
+impl From<ParseIntError> for ConfigError {
+    fn from(source: ParseIntError) -> Self {
+        Self::ParsePort(source)
+    }
+}
+----
+
+注意展开结果里没有 thiserror 的任何类型: 生成的代码只依赖标准库的格式化, 错误与转换 trait. 正因如此, 从手写实现切换到 thiserror, 或反过来改回手写实现, 都不构成公共 API 的破坏性变更.
+
+`#[error(transparent)]` 的展开思路类似, 只是把 `fmt` 和 `source()` 都委托给内部字段, 不包装新的消息.
+
+==== 编译期校验
+
+thiserror 把大部分错误挡在编译期:
+
+* 缺少 `Debug` 实现时, `Error` trait 的约束不满足, 编译失败
+* 格式字符串引用了不存在的字段, 或字段缺少对应的格式化能力, 编译失败
+* `#[from]` 所在变体包含其他业务字段, 编译失败
+* `#[from]` 导致重复的 `From` 实现, 触发 trait 冲突
+* `#[source]` 字段不满足错误类型约束, 编译失败
+
+这些检查来自宏展开和 Rust 类型系统, 不涉及运行时反射, 也没有运行期注册表.
+
+==== 运行时行为
+
+thiserror 生成的错误类型就是普通的 Rust 结构体或枚举, 没有额外的动态分发或堆分配包装. `source()` 返回借用引用, 遍历错误链不会分配内存; 真正产生开销的是字段本身的大小与 `Display` 格式化, 这与手写实现一致.
+
+需要留意错误枚举的内存布局: 枚举大小由最大变体决定. 如果某个变体持有体积较大的错误类型, 会导致整个 `Result<T, E>` 变大, 此时可以用 `Box` 包装大字段.
+
+=== 工作流程
+
+一次典型的错误传播流程如下:
+
+[plantuml, "thiserror 错误传播与原因链", format=png]
+----
+@startuml
+participant "业务函数" as Biz
+participant "底层 API" as Low
+participant "ConfigError" as Err
+participant "调用方" as Caller
+
+Biz -> Low: read_to_string("app.conf")
+Low --> Biz: Err(io::Error)
+Biz -> Err: map_err 构造 Read { path, source }
+Biz -> Biz: parse::<u32>()
+Biz -> Err: ? 触发 From<ParseIntError>
+Biz --> Caller: Err(ConfigError)
+Caller -> Err: Display / source()
+Err --> Caller: 消息与底层原因链
+@enduml
+----
+
+对应的处理步骤:
+
+. 底层函数返回自己的错误类型, 例如 `io::Error`, `ParseIntError`
+. 领域层用 `#[from]` 自动转换, 或用 `#[source]` 加 `map_err` 保留上下文
+. 调用链使用 `?` 传播错误, 编译器检查每一步是否存在对应的 `From`
+. 最外层打印 `Display`, 并按需遍历 `source()` 输出完整原因链
+
+在应用入口处, 通常把 thiserror 定义的领域错误交给 anyhow 做统一收敛:
+
+[source,rust]
+----
+use anyhow::Context;
+
+fn main() -> anyhow::Result<()> {
+    let config = load("app.conf").context("加载应用配置失败")?;
+    println!("监听端口: {}", config.port);
+    Ok(())
+}
+----
+
+`ConfigError` 实现了 `Error + Send + Sync + 'static`, anyhow 的 `From` 实现会自动接管它; `.context(...)` 再包一层操作上下文. 如果调用方需要区分错误类型并做不同处理, 应保留 `ConfigError`, 不要过早转换成 `anyhow::Error`.
+
+=== 工程实践
+
+==== 错误建模
+
+* **按业务语义划分变体:** 一个变体对应调用方需要区分的一类失败, 不要为每个底层错误或每个调用位置都建一个变体
+* **优先保存结构化上下文:** 路径, 端口, 记录 ID 等用字段保存, 在 `Display` 模板中格式化, 不要把上下文提前拼成一个 `String`
+* **权衡自动转换与上下文:** `#[from]` 简洁, 但同一个来源类型只能转换一次; 需要多处携带不同上下文时, 使用 `#[source]` 加手动构造
+* **消息面向人, 分支面向类型:** 不要解析错误字符串来做控制流, 需要分支时直接 `match` 变体或使用 downcast
+
+==== 公共 API 演进
+
+公共库的错误枚举是对外契约. 新增变体会让下游的穷尽 `match` 失效, 可以在枚举上标注 `#[non_exhaustive]`:
+
+[source,rust]
+----
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+#[non_exhaustive]
+pub enum ApiError {
+    #[error("请求参数无效: {0}")]
+    InvalidArgument(String),
+
+    #[error("资源不存在: {0}")]
+    NotFound(String),
+}
+----
+
+如果需要完全隐藏内部错误结构, 用 `#[error(transparent)]` 的不透明包装更合适. 下游只能看到公开访问器与标准错误 trait, 内部枚举可以自由调整.
+
+==== 日志与可观测性
+
+顶层 `Display` 通常只包含当前层的消息. 如果日志系统只打印 `{err}`, 底层原因不会自动出现. 两种常见处理方式是:
+
+* 日志层遍历 `source()` 输出完整原因链
+* 在顶层使用 anyhow 并采用链式格式化输出, 一次性展示所有原因
+
+另外, 不要在 `Display` 模板中既写出底层错误, 又让日志层遍历 `source()`, 这会让同一条原因重复出现.
+
+==== 跨线程与异步
+
+错误经常需要跨线程传递或存入 `tokio` 任务, 通常要求 `Send + Sync + 'static`:
+
+* 上下文字段优先使用 `String`, `PathBuf` 等拥有所有权的类型, 避免借用短生命周期数据
+* 不要在错误中保存 `Rc`, `RefCell` 等非线程安全类型
+* 如果错误需要转成 `Box<dyn Error + Send + Sync>`, 先确认所有字段满足约束
+
+thiserror 不会自动添加 `Send` 或 `Sync` 约束, 是否满足由字段类型决定; 不满足时会在跨线程转换处编译失败.
+
+==== Backtrace 的现状
+
+thiserror 支持在错误中保存 `std::backtrace::Backtrace`, 并通过 `#[backtrace]` 把来源错误的 backtrace 转发出来. 但这一步依赖 `Error::provide` 的泛型成员访问接口, 按 thiserror 2.0.24 的文档, 需要 nightly 编译器 (Rust 1.73+). 稳定版项目如果需要调用栈, 通常交给 `tracing`, `anyhow` 或日志层处理, 不必把 backtrace 字段耦合进领域错误.
+
+=== 常见误区
+
+* **只派生 `Error` 而忘记 `Debug`:** `Debug` 是 `Error` 的父 trait, 必须一并派生或手写实现
+* **同时标注 `#[from]` 与 `#[source]`:** `#[from]` 已隐含 `source`, 重复标注没有必要
+* **同一来源类型使用多个 `#[from]`:** 会生成冲突的 `From` 实现, 应在不同上下文中改用 `#[source]` 加手动构造
+* **让 `#[error(transparent)]` 携带自己的消息:** 它只做透传, 不能添加字段或新消息
+* **认为 thiserror 会自动记录调用栈或上下文:** 它只生成 trait 实现; 上下文需要字段, backtrace 依赖 nightly 或外部库
+* **在公共 API 中暴露具体错误枚举却没有演进策略:** 至少加 `#[non_exhaustive]`, 或改用不透明包装
+* **用错误消息做条件判断:** 消息会随文案调整, 应匹配枚举变体或使用类型化字段
+
+=== 总结
+
+thiserror 解决的是**错误定义**一侧的问题: 用声明式属性生成 `Display`, `Error` 和 `From`, 让手写样板代码消失, 同时不改变 Rust 原生错误模型. 记住几个对应关系即可覆盖大多数场景:
+
+* 描述错误消息用 `#[error("...")]`
+* 需要 `?` 自动转换并用来源链表达原因用 `#[from]`
+* 需要保留上下文但不自动转换用 `#[source]`
+* 需要透传或隐藏底层错误表示用 `#[error(transparent)]`
+
+在分层设计中, 库和领域层用 thiserror 定义可匹配的具体错误, 应用入口用 anyhow 统一收敛和上报; 错误变体保持业务语义, 上下文保持结构化, 原因链通过 `source()` 完整传递, 这样错误信息才既对人类可读, 也对程序可用.

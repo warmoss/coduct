@@ -1,0 +1,331 @@
+[[tensorflow-principles]]
+== TensorFlow讲解
+
+TensorFlow 是 Google 开源的**端到端机器学习平台**, 核心能力可以概括为三点: 用**张量(Tensor)** 表达数据, 用**计算图**描述运算, 用**自动微分**完成训练. 它既能支撑研究阶段的模型实验, 也提供从训练到部署的完整工具链, 覆盖服务器, 移动端, 浏览器和 TPU 集群.
+
+TensorFlow 1.x 采用 "先建静态图, 再启动会话执行" 的模式, 调试困难. TensorFlow 2.x(当前稳定版为 2.22.1, 配套 Keras 3)作了根本性调整: 默认开启**急切执行(Eager Execution)** 以贴近 Python 的直觉, 同时通过 `tf.function` 按需把函数编译成图以获取性能与可移植性. 理解 "急切执行 + 计算图" 的双模式, 是掌握 TensorFlow 的关键.
+
+=== 核心概念
+
+张量(Tensor):: 多维数组, 是 TensorFlow 中一切数据的载体. 张量**不可变**, 运算结果总是产生新张量; 它同时携带 dtype 与 shape 元信息.
+
+变量(Variable):: 可变的持久化状态, 通常存放模型参数. 训练时梯度最终作用于 `tf.Variable`.
+
+操作(Op):: 对张量的一次运算, 如加法, 矩阵乘, 卷积. 在图中, 节点是 Op, 边是流动的 Tensor, TensorFlow 之名由此而来.
+
+急切执行(Eager Execution):: TensorFlow 2 的默认执行模式, 每个 Op 立即计算并返回结果, 可以用 Python 的 `print`, 断点和原生控制流调试.
+
+计算图(Graph):: 由 `tf.function` 把 Python 函数追踪(trace)而成的静态数据流图, 可整体优化, 缓存并导出, 适合高性能训练与生产部署.
+
+梯度带(GradientTape):: TensorFlow 的自动微分接口, 记录前向运算过程, 反向播放以计算梯度.
+
+Keras:: TensorFlow 的高层模型 API(`tf.keras`). 自 TensorFlow 2.16 起默认使用 **Keras 3**, 同一份 Keras 代码可选择 TensorFlow, JAX 或 PyTorch 作为后端; 但 SavedModel, TFLite, TF Serving 等部署能力仍由 TensorFlow 运行时提供.
+
+=== 执行模型: 急切执行与计算图
+
+TensorFlow 2 同时提供两种执行方式, 开发者无需二选一, 而是按场景组合使用.
+
+[cols="1,3,3"]
+|===
+|维度|急切执行 (Eager)|图执行 (`tf.function`)
+
+|默认状态|TF 2 默认开启|需显式标注 `@tf.function`
+|执行方式|每个 Op 立即执行|先追踪成图, 再整体执行
+|调试体验|可直接 `print`, 单步调试|需用 `tf.print`, `tf.debugging`
+|性能|Python 调度开销较大|图优化, 算子融合, 并行调度
+|控制流|直接使用 Python `if`/`for`|由 AutoGraph 转换为 `tf.cond`/`tf.while_loop`
+|可导出性|不直接导出|可保存为图, 用于部署
+|===
+
+==== tf.function 的追踪机制
+
+`tf.function` 在**首次**以某组参数签名调用时, 会把 Python 函数体执行一遍, 记录所创建的 Op, 生成一张 `FuncGraph`. 之后相同签名的调用直接复用这张图, 不再经过 Python 解释器.
+
+[source,python]
+----
+@tf.function
+def dense(x, w, b):
+    return tf.matmul(x, w) + b  # 首次调用时被追踪进图
+
+# 形状 [32, 128] @ [128, 64] -> [32, 64], 触发一次追踪
+y1 = dense(tf.ones([32, 128]), tf.ones([128, 64]), tf.zeros([64]))
+# 相同 shape 与 dtype, 直接复用已追踪的图
+y2 = dense(tf.ones([32, 128]), tf.ones([128, 64]), tf.zeros([64]))
+# shape 变化, 触发重新追踪(retracing)
+y3 = dense(tf.ones([16, 128]), tf.ones([128, 64]), tf.zeros([64]))
+----
+
+注意最后一行: 每次签名变化都会重新追踪, 频繁重追踪会显著拖慢训练. 解决方法有两种:
+
+* 用 `input_signature` 声明固定签名, 只保留动态维度.
+* 对 Python 标量参数使用 `tf.Tensor` 或在追踪时避免依赖具体取值.
+
+[source,python]
+----
+w = tf.Variable(tf.ones([128, 64]))
+b = tf.Variable(tf.zeros([64]))
+
+@tf.function(
+    input_signature=[tf.TensorSpec(shape=[None, 128], dtype=tf.float32)]
+)
+def dense(x):
+    return tf.matmul(x, w) + b
+----
+
+`tf.function` 内的 Python 控制流依赖的是**追踪时的值**, 若需要随数据变化的控制流, 必须使用 `tf.cond`, `tf.while_loop`, 或依赖 AutoGraph 把 Python 的 `if`/`for` 改写为图算子. 图的内部也不能调用 `.numpy()` 等宿主侧操作.
+
+=== 整体架构
+
+从代码到硬件, TensorFlow 自顶向下分为计算表达, 图表示, 编译优化与运行时四层, 部署产物则从运行时中导出.
+
+[plantuml, "TensorFlow 分层架构", format=png]
+----
+@startuml
+top to bottom direction
+
+rectangle "Python / C++ API\n(tf.keras, tf.data, tf.nn)" as API
+rectangle "图表示层\n(tf.function / FuncGraph)" as Graph
+rectangle "优化与编译层\n(Grappler 图优化 / XLA)" as Opt
+rectangle "TensorFlow Runtime\n(执行调度 / 分布式)" as Runtime
+rectangle "CPU" as CPU
+rectangle "GPU" as GPU
+rectangle "TPU" as TPU
+rectangle "部署产物\n(SavedModel / TFLite / TF.js)" as Deploy
+
+API --> Graph
+Graph --> Opt
+Opt --> Runtime
+Runtime --> CPU
+Runtime --> GPU
+Runtime --> TPU
+Runtime --> Deploy
+@enduml
+----
+
+其中 **Grappler** 负责图级优化(常量折叠, 公共子表达式消除, 算子融合), **XLA(Accelerated Linear Algebra)** 负责把子图编译为针对特定硬件的融合内核, 在 TPU 与 GPU 上收益明显.
+
+=== 训练工作流
+
+标准训练流程分为五步: 准备数据, 构建模型, 指定损失与优化器, 训练, 保存与部署.
+
+. **准备数据**: 用 `tf.data` 构造高效数据管道.
+. **构建模型**: 使用 Keras 的 Sequential, Functional 或模型子类化.
+. **编译模型**: 指定优化器, 损失函数与评估指标.
+. **训练模型**: 调用 `model.fit`, 或编写自定义循环.
+. **保存模型**: 保存 `.keras` 权重或导出 SavedModel.
+
+[plantuml, "TensorFlow 训练循环", format=png]
+----
+@startuml
+start
+:构建 Dataset 管道\n(map / batch / prefetch);
+:构建并编译 Keras 模型;
+repeat
+  :取出一个 batch;
+  :前向计算得到 logits;
+  :计算损失 loss;
+  :GradientTape 反向求梯度;
+  :optimizer.apply_gradients 更新参数;
+repeat while (仍有 batch?) is (是) not (否)
+:保存 model.keras;
+:export 导出 SavedModel;
+stop
+@enduml
+----
+
+==== 使用 Keras 高层接口
+
+对常规任务, `model.fit` 已封装完整训练循环, 代码最为简洁:
+
+[source,python]
+----
+import tensorflow as tf
+from tensorflow import keras
+
+(x_train, y_train), (x_test, y_test) = keras.datasets.mnist.load_data()
+x_train, x_test = x_train / 255.0, x_test / 255.0
+
+model = keras.Sequential([
+    keras.layers.Input(shape=(28, 28)),
+    keras.layers.Flatten(),
+    keras.layers.Dense(128, activation="relu"),
+    keras.layers.Dropout(0.2),
+    keras.layers.Dense(10),
+])
+
+model.compile(
+    optimizer=keras.optimizers.Adam(1e-3),
+    loss=keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+    metrics=["accuracy"],
+)
+
+model.fit(x_train, y_train, batch_size=64, epochs=5, validation_split=0.1)
+model.evaluate(x_test, y_test)
+----
+
+==== 使用自定义训练循环
+
+需要精细控制梯度裁剪, 多任务损失或动态学习率时, 使用 `GradientTape` 编写训练循环. 反向传播遵循链式法则:
+
+[stem]
+++++
+(partial L)/(partial w) = (partial L)/(partial y) * (partial y)/(partial z) * (partial z)/(partial w)
+++++
+
+`GradientTape` 在前向阶段记录每一步 Op, 反向时按链式法则逐层回放并累乘局部梯度.
+
+[source,python]
+----
+optimizer = keras.optimizers.Adam(1e-3)
+loss_fn = keras.losses.SparseCategoricalCrossentropy(from_logits=True)
+
+@tf.function
+def train_step(x, y):
+    with tf.GradientTape() as tape:
+        logits = model(x, training=True)
+        loss = loss_fn(y, logits)
+    grads = tape.gradient(loss, model.trainable_variables)
+    optimizer.apply_gradients(zip(grads, model.trainable_variables))
+    return loss
+
+for epoch in range(5):
+    for x, y in dataset:
+        loss = train_step(x, y)
+----
+
+默认情况下 `GradientTape` 只能求一次梯度; 需要计算高阶导数或对同一损失求多组梯度时, 构造时传入 `persistent=True`, 并在用完后调用 `del tape`.
+
+=== 数据管道 tf.data
+
+`tf.data` 以流式方式构建输入管道, 是训练吞吐量的关键. 典型链路按顺序为: 切分 -> 乱序 -> 并行解析 -> 批量 -> 预取.
+
+[source,python]
+----
+def preprocess(features, label):
+    features = tf.cast(features, tf.float32) / 255.0
+    return features, label
+
+dataset = (tf.data.Dataset.from_tensor_slices((x_train, y_train))
+           .shuffle(10_000)
+           .map(preprocess, num_parallel_calls=tf.data.AUTOTUNE)
+           .batch(128)
+           .prefetch(tf.data.AUTOTUNE))
+----
+
+几个容易忽略的顺序问题:
+
+* `shuffle` 的缓冲区应足够大(通常数千以上), 否则打乱效果有限; 应在 `batch` 之前执行.
+* `map` 使用 `num_parallel_calls=tf.data.AUTOTUNE` 让 CPU 预处理与 GPU 训练重叠.
+* `prefetch` 必须放在链路**最后**, 让下一批数据提前准备好.
+* 大数据集可先 `cache` 到内存或本地文件, 避免每个 epoch 重复解析.
+* 训练管道与验证管道分开构造, 验证管道不调用 `shuffle`.
+
+=== 分布式训练与混合精度
+
+分布式训练通过 `tf.distribute.Strategy` 统一抽象, 模型代码几乎无需改动.
+
+[cols="2,3,3"]
+|===
+|策略|并行方式|典型场景
+
+|`MirroredStrategy`|单机多卡数据并行|一台服务器多张 GPU
+|`MultiWorkerMirroredStrategy`|多机多卡数据并行|集群训练
+|`TPUStrategy`|TPU 数据并行|Google Cloud TPU
+|`ParameterServerStrategy`|参数服务器架构|超大规模稀疏模型
+|===
+
+[source,python]
+----
+strategy = tf.distribute.MirroredStrategy()
+print("副本数:", strategy.num_replicas_in_sync)
+
+with strategy.scope():
+    model = build_model()
+    model.compile(optimizer="adam", loss="sparse_categorical_crossentropy")
+----
+
+在 `strategy.scope()` 内创建模型与优化器, 会把变量复制到各设备并在梯度聚合后同步更新. 全局 batch size 应等于单卡 batch size 乘以副本数.
+
+**混合精度**同时使用 float16 计算与 float32 权重, 可显著降低显存占用并利用 Tensor Core:
+
+[source,python]
+----
+keras.mixed_precision.set_global_policy("mixed_float16")
+----
+
+启用后 Keras 层的计算与输出会转为 float16, 优化器自动进行损失缩放; 数值敏感的输出层建议显式指定 `dtype="float32"`. 此外, 可在 `tf.function` 上设置 `jit_compile=True` 启用 XLA 编译, 对小算子密集的模型加速明显.
+
+=== 模型保存与部署
+
+TensorFlow 提供多种导出形态, 对应不同运行环境.
+
+[cols="2,3,3"]
+|===
+|产物|生成方式|适用场景
+
+|`.keras`|`model.save("model.keras")`|继续训练, Python 侧加载
+|SavedModel|`model.export("saved_model")`|TF Serving, 跨语言推理, 继续转换
+|TFLite|`tf.lite.TFLiteConverter`|移动端, 嵌入式, 边缘设备
+|TF.js|`tensorflowjs_converter`|浏览器端推理
+|===
+
+[source,python]
+----
+model.save("model.keras")          # Keras 3 原生格式, 保留结构, 权重与优化器状态
+model.export("saved_model")        # 导出为语言无关的 SavedModel
+
+# 由 SavedModel 转换为 TFLite
+converter = tf.lite.TFLiteConverter.from_saved_model("saved_model")
+tflite_model = converter.convert()
+with open("model.tflite", "wb") as f:
+    f.write(tflite_model)
+----
+
+生产中通常的组合是: 训练完成后导出 SavedModel, 由 **TensorFlow Serving** 提供 gRPC/REST 推理服务; 移动端走 TFLite; 浏览器走 TF.js. 需要量化压缩时, 可在 TFLite 转换阶段指定 `optimizations=[tf.lite.Optimize.DEFAULT]`.
+
+=== 与 PyTorch 的对比
+
+TensorFlow 与 PyTorch 都是主流深度学习框架, 差异主要体现在设计取向与生态重心上.
+
+[cols="1,3,3"]
+|===
+|维度|TensorFlow|PyTorch
+
+|编程模型|急切执行 + `tf.function` 图编译双模式|默认动态图, 可选 `torch.compile` 加速
+|调试体验|急切模式接近原生 Python, 图模式较难调试|动态图直观, 调试便利
+|部署链路|SavedModel, TF Serving, TFLite, TF.js 完整|TorchScript, ONNX, TorchServe
+|生态重心|生产部署, 移动端, TPU, Keras 高层 API|学术研究, 大模型训练, 社区生态
+|大模型场景|多用于传统深度学习与生产推理|当前大模型训练的主流框架
+|===
+
+自 Keras 3 起, Keras 成为多后端框架: 同一模型定义可在 TensorFlow, JAX, PyTorch 之间切换. 这并不意味着 TensorFlow 被削弱, 它在部署产物, 移动端和 TPU 上的积累仍是其核心优势.
+
+=== 常见问题与最佳实践
+
+* **图形追踪导致的重追踪**: 避免向 `@tf.function` 传入变化的 Python 值或不同 shape 的张量, 使用 `input_signature` 约束签名; 必要时设置 `reduce_retracing=True`.
+* **在图里调用宿主侧操作**: `tf.function` 内不要调用 `.numpy()`, `print` 打印张量值, 应使用 `tf.print` 或 `tf.debugging`.
+* **GPU 显存被一次性占满**: 在创建任何 GPU 张量前设置显存按需增长.
++
+[source,python]
+----
+gpus = tf.config.list_physical_devices("GPU")
+for gpu in gpus:
+    tf.config.experimental.set_memory_growth(gpu, True)
+----
+
+* **随机性不可复现**: 训练前调用 `keras.utils.set_random_seed(42)`, 需要严格确定性时再调用 `tf.config.experimental.enable_op_determinism()`.
+* **混合精度精度异常**: 检查是否在输出层指定了 `dtype="float32"`, 以及损失函数与梯度是否发生溢出.
+* **模型无法导出**: `model.export()` 要求模型已经构建并完成一次前向调用; 子类化模型应明确 `build` 或提供 `call`.
+* **验证集指标与训练不一致**: 确认 `fit` 会自动切换 `training` 标志, 自定义循环中必须显式传入 `training=True/False`.
+* **Keras 3 行为差异**: 旧代码中的 `tf.keras` 在 TF 2.16 后已对应 Keras 3, 部分私有 API, `tf.keras.layers.experimental` 等接口有变动, 迁移前先核对版本.
+
+=== 总结
+
+TensorFlow 的设计主线是**统一的张量计算与可移植的图执行**:
+
+* 用张量与 `tf.Variable` 表达数据与参数, 用 Op 描述计算.
+* 平时使用急切执行获得开发效率, 用 `tf.function` 把热点函数编译成图获得性能与可导出性.
+* 用 `tf.data` 构建高效输入管道, 用 `GradientTape` 完成自定义训练, 用 `tf.distribute.Strategy` 扩展到多设备.
+* 通过 `.keras`, SavedModel, TFLite, TF.js 覆盖从实验到生产的全链路部署.
+
+参考: <<大模型/大模型原理讲解.adoc#, 大模型原理讲解>>, <<大模型/大模型反向传导原理讲解.adoc#, 大模型反向传导原理讲解>>

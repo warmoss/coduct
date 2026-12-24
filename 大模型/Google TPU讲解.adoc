@@ -1,0 +1,326 @@
+[[google-tpu-principles]]
+== Google TPU讲解
+
+TPU(Tensor Processing Unit, 张量处理器) 是 Google 为神经网络工作负载自研的**领域专用芯片(ASIC)**. 与 GPU 的通用并行核心不同, TPU 把绝大部分芯片面积留给矩阵乘, 片上 SRAM 与片间互联, 以更低的功耗换取更高的有效算力. 第一代 TPU 于 2015 年在 Google 数据中心上线, 此后按代际演进, 目前最新一代为 TPU v7(Ironwood), 支撑着 Gemini 等大模型的训练与推理.
+
+理解 TPU 需要抓住三条主线:
+
+* **单芯片**: 脉动阵列如何把矩阵乘的访存与计算降到最低.
+* **多芯片**: 环面互联与光电路交换如何支撑数千颗芯片协同工作.
+* **软件栈**: JAX 与 XLA 如何把计算图切分, 融合并编译为 TPU 指令.
+
+=== 核心概念
+
+TPU:: Tensor Processing Unit, 面向张量运算的领域专用加速器. 名称中的 Tensor 指多维数组, 神经网络的权重, 激活与梯度都以张量形式表达.
+
+DSA:: Domain-Specific Architecture, 领域专用架构. 省去分支预测, 乱序执行, 多级缓存等通用处理器开销, 把面积集中到目标负载上, TPU 是典型的 DSA.
+
+MXU:: Matrix Multiply Unit, 矩阵乘单元. 以脉动阵列实现, 承担卷积与线性层的主体计算.
+
+VPU:: Vector Processing Unit, 向量处理单元. 负责激活函数, 归一化, 逐元素运算与归约等非矩阵计算.
+
+UB:: Unified Buffer, 片上 SRAM. 暂存 MXU 的输入输出与中间激活, 减少对 HBM 的访问.
+
+HBM:: High Bandwidth Memory, 高带宽显存. 存放权重, 激活, 梯度与优化器状态.
+
+ICI:: Inter-Chip Interconnect, 片间高速互联. 把多颗 TPU 直接连成环面拓扑, 供集合通信使用.
+
+OCS:: Optical Circuit Switch, 光电路交换机. 通过光开关动态重配芯片间的连接关系, 突破大规模环面拓扑的布线限制.
+
+SparseCore:: 稀疏计算单元. 面向推荐模型的超大嵌入表查表与稀疏梯度更新.
+
+XLA:: Accelerated Linear Algebra, Google 的图编译器. 把高层计算图优化, 融合并生成针对 TPU 的机器指令.
+
+Pod / Slice:: Pod 是物理集群单元; Slice 是划分给用户的逻辑切片, 具有确定的芯片数量与拓扑.
+
+=== 单芯片架构
+
+一颗 TPU 芯片是一个围绕矩阵乘组织的数据流系统. 主机 CPU 通过 PCIe 下发程序与数据, 芯片内部由 Scalar Unit 执行指令并调度各单元, DMA 负责在 HBM 与片上 SRAM 之间搬运数据, MXU 完成主体乘加, VPU 做后处理.
+
+[plantuml, "TPU 单芯片架构与数据通路", format=png]
+----
+@startuml
+skinparam componentStyle rectangle
+
+rectangle "主机 CPU" as Host
+package "TPU 芯片" {
+  rectangle "Scalar Unit\n(指令控制与调度)" as Scalar
+  rectangle "MXU 脉动阵列\n(矩阵乘)" as MXU
+  rectangle "VPU 向量单元\n(激活, 归一化, 逐元素)" as VPU
+  rectangle "Unified Buffer\n(片上 SRAM)" as UB
+  rectangle "Accumulator\n(累加器)" as Acc
+  rectangle "SparseCore\n(稀疏嵌入)" as Sparse
+  rectangle "HBM\n(高带宽显存)" as HBM
+  rectangle "ICI\n(片间互联)" as ICI
+}
+
+Host --> HBM : 下发程序, 加载权重与数据
+HBM --> UB : DMA 搬运
+UB --> MXU : 激活与权重
+MXU --> Acc : 部分和
+Acc --> VPU : 结果后处理
+VPU --> UB : 写回激活
+UB --> HBM : 结果写回
+Sparse <--> UB : 嵌入读写
+HBM <--> ICI : 跨芯片通信
+Scalar ..> MXU : 控制
+Scalar ..> VPU : 控制
+@enduml
+----
+
+以第一代 TPU 为例, 其核心规格可以说明这一架构的基本取向:
+
+* MXU 为 256 x 256 的 8 位脉动阵列, 每拍执行 65,536 次乘加.
+* 700 MHz 主频下峰值约 92 TOPS(INT8), 而功耗仅 15-30 W.
+* 片上 UB 为 24 MiB, 片外为 8 GiB DDR3, 芯片面积主要用于乘加单元与 SRAM.
+
+第一代 TPU 只做推理. 从 TPU v2 开始, 芯片引入 **bfloat16** 与 HBM, 并通过 ICI 把多颗芯片连成集群, TPU 由此进入训练领域.
+
+==== 脉动阵列
+
+卷积, 线性层与注意力投影最终都归约为矩阵乘:
+
+[stem]
+++++
+C_(i,j) = sum_(k=1)^(K) A_(i,k) B_(k,j)
+++++
+
+TPU 的 MXU 把这一运算映射到二维**脉动阵列(Systolic Array)** 上. 阵列由 N x N 个相同的处理单元(PE) 组成, 数据像心跳一样按节拍逐级流过阵列, "脉动" 由此得名. 其计算过程如下:
+
+. 权重预装载: 把权重矩阵的一块从 UB 读出, 预先存入每颗 PE 的寄存器, 即**权重驻留(Weight Stationary)**.
+. 激活流入: 输入矩阵的一行在每拍从阵列左侧送入, 逐拍向右移动一格.
+. 同步乘加: 每颗 PE 每拍执行 `acc = acc + a * w`, 把输入 `a` 传给右邻, 把部分和 `acc` 传给下邻.
+. 结果流出: 经过 2N-1 拍, 该块的全部结果从阵列底部流入累加器, 再进入 VPU 做后续处理.
+
+这套结构的效率来自**数据复用**与**规整布线**:
+
+* 每个输入的激活被同一行的 N 颗 PE 复用, 每个权重在整个 batch 上被反复复用, 大幅降低对 UB 与 HBM 的带宽需求.
+* PE 之间只有相邻连线, 布线短且规整, 无需多端口寄存器堆, 便于提高主频并扩大阵列规模.
+* 数据流完全由编译期确定的节拍驱动, 行为确定, 没有动态调度开销, 适合大规模同步并行.
+
+代价是**灵活性**: 矩阵的 M, N, K 维度需要按阵列大小分块, 小矩阵或维度不对齐会浪费算力. 因此 TPU 上通常要使用较大的 batch, 并把维度补齐到 128 等对齐边界.
+
+==== 精度与数值格式
+
+MXU 的乘加以较低精度执行, 累加则以 FP32 完成, 这是深度学习训练能够在低精度下保持稳定的关键. TPU 常用的数值格式如下:
+
+[cols="2,1,1,1,3"]
+|===
+|格式|位宽|指数位|尾数位|特点
+
+|FP32|32|8|23|基准精度, 动态范围约 10^-38 到 10^38
+|BF16|16|8|7|动态范围与 FP32 相同, 有效精度约 2-3 位十进制, 无需 loss scaling
+|FP16|16|5|10|精度高于 BF16, 但范围窄, 训练常需 loss scaling
+|FP8 (E4M3)|8|4|3|训练与推理加速, 需配合缩放因子
+|FP8 (E5M2)|8|5|2|动态范围更大, 精度更低
+|INT8|8|-|-|推理量化常用, 需校准数据
+|===
+
+**bfloat16** 是 TPU 训练的主力格式. 它保留了与 FP32 相同的 8 位指数, 动态范围一致, 几乎不会梯度下溢或上溢, 因此不需要 FP16 那样的损失缩放; 代价是 7 位尾数精度较粗, 对 softmax, layernorm, 归约等数值敏感运算, 通常保留 FP32 计算.
+
+较新的代际进一步支持 FP8. TPU v7(Ironwood) 的峰值算力即按 FP8 标注, 适合大模型训练与推理中对吞吐更敏感, 对精度容忍度更高的矩阵乘.
+
+=== 片间互联与集群
+
+大模型训练的每一步都要在芯片间同步梯度, 集合通信(尤其是 all-reduce) 很容易成为瓶颈. TPU 从 v2 起把 **ICI** 直接集成进芯片, 芯片之间以高速 SerDes 直连, 不经过主机或外部交换机.
+
+集群层面采用**环面(Torus) 拓扑**:
+
+* 每颗芯片按维度与相邻芯片直连, 二维环面每颗芯片有 4 个邻居, 三维环面有 6 个邻居.
+* 环面的每条轴首尾相连, 任意两芯片之间有多条等价路径, all-reduce 可以沿环面维度规约为环上 reduce-scatter 与 all-gather.
+* 拓扑决定了通信带宽与延迟, 用户的 Slice 形状(如 4x4x4, 8x8x8, 16x16x16) 必须与并行策略匹配.
+
+从 TPU v4 起, 大规模 Pod 引入 **OCS(光电路交换机)**. 芯片间的部分链路经过 MEMS 光开关, 可以在毫秒级动态重配连接关系. OCS 带来两个好处: 一是把 4096 颗芯片组织成一个逻辑上的三维环面; 二是某颗芯片故障时可以把坏节点隔离并绕行, 避免整个 Pod 报废.
+
+一个 Pod 是物理集群, 一个 Slice 是用户申请的切片. 例如在 Cloud TPU v4 上指定 `--topology=4x4x4` 即申请 64 颗芯片组成的三维环面. 当任务规模超过单个 Pod 时, 可以使用 Multi-Slice 训练, 把多个 Slice 当作数据并行组拼在一起.
+
+=== 软件栈
+
+TPU 的软件栈自顶向下分为四层:
+
+[cols="2,3,4"]
+|===
+|层次|组件|作用
+
+|前端框架|JAX, TensorFlow, PyTorch/XLA|定义模型, 数据管道与训练循环
+|编译器|XLA (HLO / LLO)|图优化, 算子融合, 分片推导, 生成 TPU 指令
+|运行时|PJRT, libtpu|加载可执行程序, 调度设备与集合通信
+|工具链|Cloud TPU VM, XProf, MaxText, Orbax|资源申请, 性能分析, 参考实现与检查点
+|===
+
+XLA 采用**整图编译**模式: 前端把整个训练或推理步骤表示为 HLO 图, 编译器在全局视角下做优化, 再降级为 TPU 指令.
+
+[plantuml, "XLA 编译与执行流水线", format=png]
+----
+@startuml
+start
+:JAX / PyTorch-XLA / TensorFlow 计算图;
+:前端变换\n(jit, grad, vmap, shard_map);
+:HLO 图优化\n(常量折叠, 代数化简, 算子融合);
+:分片与布局推导\n(GSPMD, layout assignment);
+:LLO 降级与调度\n(TPU 指令, 融合内核, 流水);
+:可执行程序缓存\n(相同 shape 复用);
+:多芯片执行\n(ICI 集合通信);
+stop
+@enduml
+----
+
+几个关键优化阶段:
+
+* **算子融合**: 把逐元素运算, 归约与相邻矩阵乘合并为少量内核, 减少 UB 与 HBM 之间的往返.
+* **布局推导**: 自动选择张量在 UB 中的排布方式, 使 MXU 输入满足对齐要求.
+* **分片推导**: 依据用户声明的 sharding 规则, 推导每颗芯片的局部计算, 并自动插入集合通信.
+* **重计算**: 在显存不足时自动或手动重算中间激活, 用计算换显存.
+
+由于编译以静态 shape 为前提, **任何 shape 或 Python 控制流的变化都会触发重新编译**. 这也是使用 TPU 时最需要留意的性能陷阱.
+
+PJRT 是 XLA 的插件化运行时接口. JAX, PyTorch/XLA 与 TensorFlow 都通过它接入 TPU 运行时, 而无需各自维护一套设备管理代码.
+
+==== 编程模型: SPMD
+
+TPU 集群采用 **SPMD(Single Program, Multiple Data)** 模型: 所有芯片执行同一份程序, 数据与参数按分片规则分布到不同芯片, XLA 在编译期把全局程序划分到各设备.
+
+JAX 是 TPU 上的一等公民, 常用变换如下:
+
+* `jax.jit`: 把函数追踪为计算图并交给 XLA 编译.
+* `jax.grad`: 自动微分, 计算梯度.
+* `jax.vmap`: 自动向量化, 沿某个维度批量执行.
+* `jax.sharding.Mesh` 与 `PartitionSpec`: 声明设备网格与张量分片方式.
+* `jax.shard_map`: 显式编写每颗芯片的局部逻辑与集合通信.
+* `jax.pmap`: 旧版多设备并行接口, 新代码推荐使用 sharding 与 GSPMD.
+
+下面的例子在 8 颗芯片上做数据并行, 参数在所有芯片复制, 输入按 batch 维切分:
+
+[source,python]
+----
+import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+mesh = Mesh(jax.devices(), ("data",))          # 8 颗芯片组成数据并行网格
+replicated = NamedSharding(mesh, P())          # 参数在所有芯片复制
+sharded = NamedSharding(mesh, P("data"))       # batch 维按芯片切分
+
+params = jax.device_put(params, replicated)
+x = jax.device_put(x, sharded)
+y = jax.device_put(y, sharded)
+
+@jax.jit
+def train_step(params, x, y):
+    def loss_fn(p):
+        logits = x @ p["w"] + p["b"]
+        return jnp.mean((logits - y) ** 2)
+
+    grads = jax.grad(loss_fn)(params)
+    # 梯度按 batch 维分布, 参数被复制, XLA 会自动插入 all-reduce
+    return jax.tree.map(lambda p, g: p - 1e-3 * g, params, grads)
+
+for x_batch, y_batch in loader:
+    params = train_step(params, x_batch, y_batch)  # shape 不变则复用编译结果
+----
+
+注意最后一行: 只要 `loader` 产出的 batch shape 保持不变, XLA 就复用同一份可执行程序; 若序列长度随样本变化, 每次都会触发重编译. 常见做法是把长度分桶(bucket), 或直接 padding 到固定长度.
+
+=== 训练与推理流程
+
+==== 训练流程
+
+TPU 上的大模型训练大致分为六步:
+
+. **数据准备**: 使用 Grain 或 `tf.data` 构建数据管道, 采用较大的全局 batch, 并提前做分片与预取.
+. **模型定义**: 用 Flax, NNX 或 MaxText 等实现纯函数式的模型, 参数作为显式输入传入.
+. **并行切分**: 通过 `Mesh` 与 `PartitionSpec` 组合数据并行, 张量并行, 流水并行与 FSDP, 使每颗芯片的显存与通信量可控.
+. **编译执行**: `jax.jit` 在首次调用时编译出可执行程序, 后续相同 shape 的步骤直接复用.
+. **检查点**: 用 Orbax 周期性异步写入 GCS, 应对抢占式实例回收与芯片故障.
+. **性能分析**: 用 XProf 查看 MXU 利用率, 算子耗时与集合通信占比, 定位瓶颈.
+
+[plantuml, "TPU 训练循环", format=png]
+----
+@startuml
+start
+repeat
+  :数据管道读取下一个 batch\n(固定 shape, 预取);
+  :前向计算得到 logits 与 loss;
+  :jax.grad 反向计算梯度;
+  :XLA 插入 all-reduce / all-gather;
+  :优化器更新参数;
+  :周期性写入 Orbax checkpoint;
+repeat while (继续训练?) is (是) not (否)
+stop
+@enduml
+----
+
+TPU 的强项是**可预测的高吞吐**: 固定 shape 的大矩阵乘在 MXU 上效率很高, 配合 ICI 与 OCS, 可以把数千颗芯片组织成一台同步训练的超级计算机; 代价是并行策略与拓扑必须提前规划, 动态负载的调优空间较小.
+
+==== 大模型推理
+
+大模型推理分为两个阶段:
+
+Prefill:: 并行处理输入 prompt, 计算密集型, 受算力与矩阵规模限制.
+Decode:: 逐 token 生成, 访存密集型, 受 HBM 带宽与 KV cache 容量限制.
+
+TPU 针对推理的优化点包括:
+
+* **HBM 容量与带宽**: TPU v7 提供 192 GiB HBM 与 7.4 TB/s 带宽, 可以容纳更长的 KV cache 与更大的权重.
+* **量化**: 权重使用 INT8 或 FP8, 在精度可接受时显著提升吞吐.
+* **连续批处理**: 把不同请求的 decode 步骤拼接成 batch, 填满 MXU.
+* **KV cache 管理**: 采用分页式管理减少显存碎片, 结合前缀缓存复用公共 prompt.
+* **推理引擎**: Google 官方 JetStream 与 vLLM 的 TPU 后端均已支持 Cloud TPU.
+
+TPU v5e 与 v6e 定位推理与中等规模训练, TPU v7 则同时面向超大规模训练与推理; 推荐系统中的嵌入查表由 SparseCore 承担, 与 MXU 的稠密矩阵计算形成互补.
+
+=== 代际演进
+
+[cols="2,1,2,3,1"]
+|===
+|代际|推出|定位|单芯片关键规格|最大 Pod
+
+|TPU v1|2015|推理|92 TOPS INT8, 24 MiB UB, 8 GiB DDR3, 28 nm|单卡
+|TPU v2|2017|训练与推理|45 TFLOPS BF16, 16 GiB HBM|256 芯片
+|TPU v3|2018|训练|123 TFLOPS BF16, 32 GiB HBM, 液冷|1024 芯片
+|TPU v4|2021|大规模训练|275 TFLOPS BF16, 32 GiB HBM, SparseCore|4096 芯片
+|TPU v5e|2023|推理与中等训练|197 TFLOPS BF16, 16 GiB HBM|256 芯片
+|TPU v5p|2023|超大规模训练|459 TFLOPS BF16, 95 GiB HBM|8960 芯片
+|TPU v6e (Trillium)|2024|训练与推理|918 TFLOPS BF16, 32 GiB HBM, 1.6 TB/s|256 芯片
+|TPU v7 (Ironwood)|2025|大模型训练与推理|4614 TFLOPS FP8, 192 GiB HBM, 7.4 TB/s|9216 芯片
+|===
+
+表中数据为公开资料中的单芯片峰值与最大 Pod 规模, 实际吞吐受输入 shape, 并行策略与通信占比影响, 应以实测为准. TPU 不对个人出售, 通常通过 Google Cloud TPU, Colab 或 Kaggle 使用.
+
+=== 与 GPU 的对比
+
+[cols="1,3,3"]
+|===
+|维度|Google TPU|NVIDIA GPU
+
+|设计取向|DSA, 面向矩阵乘, 省去通用控制与多级缓存|SIMT, 通用并行, 兼顾图形与计算
+|编程模型|JAX/XLA 整图编译, SPMD 分片|CUDA/Triton 核函数, 动态调度
+|算子灵活性|固定流水, 非矩阵与自定义算子支持有限|算子生态丰富, 自定义灵活
+|片间互联|ICI + 环面 + OCS, 大规模同步训练效率高|NVLink + InfiniBand, 生态成熟
+|软件生态|JAX 为主, PyTorch/XLA 可用|CUDA 生态, 主流框架原生支持
+|典型场景|超大规模固定 shape 训练, 高吞吐推理, 推荐系统|通用训练, 科研, 推理, 图形渲染
+|===
+
+TPU 与 GPU 并非替代关系. TPU 在矩阵乘占比高, shape 稳定, 规模极大的场景中效率与能效优势明显, 且集群规模可以做到近万颗芯片; GPU 在算子多样性, 动态负载与开发者生态上更强, 是当前大模型训练最通用的选择. 近年 PyTorch/XLA 与 vLLM 等项目的推进, 也让 PyTorch 模型迁移到 TPU 的成本明显下降.
+
+=== 常见问题与最佳实践
+
+* **频繁重编译**: 输入 shape, 序列长度或 Python 标量变化都会触发 XLA 重编译. 采用固定 shape, 长度分桶或 padding, 并在日志中观察编译次数.
+* **MXU 利用率低**: batch 太小或矩阵维度未对齐 128 时, 脉动阵列大量空闲. 增大全局 batch, 合并小算子, 用 XProf 检查利用率与算子耗时分布.
+* **主机与设备同步**: 避免在 `jax.jit` 中调用 `.numpy()`, `.item()` 或每步打印 loss; 使用 `jax.debug.print` 或周期性同步, 否则会打断异步执行并拖慢训练.
+* **集合通信成为瓶颈**: 分片方式要与 Slice 拓扑匹配, 尽量把集合通信留在编译后的计算图内, 避免每步从主机 `device_put` 数据.
+* **显存不足**: 启用激活重计算, 增大 FSDP 或张量并行度, 做梯度累积, 或评估更大 HBM 的世代与 Slice.
+* **低精度数值问题**: BF16 精度较粗, softmax, layernorm, 损失归约等保留 FP32; 出现 NaN 或 loss spike 时先检查缩放与累加精度.
+* **动态控制流**: 依赖设备数据的 Python `if`/`for` 无法在图内执行; 改用 `jax.lax.cond`, `jax.lax.while_loop` 或 `jax.lax.scan`.
+* **自定义算子缺失**: CUDA 扩展无法在 TPU 上运行; 优先使用 XLA 支持的算子, 确有需要时用 Pallas 编写 TPU 自定义内核.
+* **成本与抢占**: 使用抢占式 TPU 时提高 checkpoint 频率; 根据模型规模与拓扑要求选择合适的 Slice, 避免小任务占用过大拓扑造成浪费.
+
+=== 总结
+
+Google TPU 的设计主线是**围绕矩阵乘的专用化与规模化**:
+
+* 单芯片用脉动阵列完成高复用, 确定性的矩阵乘, 用 BF16/FP8 与 FP32 累加兼顾吞吐与稳定.
+* 集群用 ICI 直连环面并引入 OCS 动态重配, 把数千颗芯片连成统一的高带宽训练系统.
+* 软件上以 JAX 与 XLA 为核心, 通过整图编译与 SPMD 分片把全局计算映射到多芯片, 静态 shape 既是性能保障, 也是使用约束.
+
+参考: <<大模型/TensorFlow讲解.adoc#, TensorFlow讲解>>, <<大模型/大模型原理讲解.adoc#, 大模型原理讲解>>, <<大模型/大模型反向传导原理讲解.adoc#, 大模型反向传导原理讲解>>, <<硬件/GPU讲解.adoc#, GPU讲解>>

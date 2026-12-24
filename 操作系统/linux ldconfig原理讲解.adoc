@@ -1,0 +1,419 @@
+[[linux-ldconfig-principles]]
+== linux ldconfig原理讲解
+
+动态链接的可执行文件在启动时并不包含依赖库的代码, 它只在 ELF 动态段中记录一组 **SONAME**, 由动态链接器在运行时定位并加载对应的共享库. 如果每次启动都遍历多个目录查找文件, 开销大且检索顺序难以统一. `ldconfig` 正是为解决这一问题而设计的系统工具: 它预先扫描受信任的库目录, 生成 `/etc/ld.so.cache`, 并维护 SONAME 符号链接, 让动态链接器在启动阶段快速定位库文件.
+
+本文从动态链接的查找链路出发, 剖析 ldconfig 的缓存构建流程, SONAME 链接维护机制, 以及动态链接器如何使用缓存.
+
+=== 为什么需要 ldconfig
+
+动态链接需要解决两个问题:
+
+* **运行时定位:** 可执行文件只知道依赖的 SONAME, 例如 `libfoo.so.1`, 不知道它在磁盘上的完整路径.
+* **快速查找:** 系统库分布在多个目录, 逐目录扫描会让每次进程启动都产生大量 `stat` 与 `open` 系统调用.
+
+常见的定位手段各有局限:
+
+[cols="2,3,3"]
+|===
+| 方式 | 优点 | 局限
+
+| 绝对路径 (依赖名含 `/`)
+| 精确, 无歧义
+| 路径写死, 库迁移后失效
+
+| `DT_RPATH` / `DT_RUNPATH`
+| 随二进制携带, 支持 `$ORIGIN`
+| 需要在链接时指定, 修改需重新链接
+
+| `LD_LIBRARY_PATH`
+| 调试方便, 无需重新编译
+| 污染全局环境, setuid 程序中会被忽略
+
+| `ldconfig` 缓存
+| 系统级统一配置, 查找接近 `O(log n)`
+| 新增或删除库后需要重建缓存
+|===
+
+`ldconfig` 的定位是**缓存构建器**: 它不是常驻进程, 也不负责编译期链接. 它在软件包安装, 升级或人工调整库目录后运行一次, 把"SONAME 到路径"的映射固化为二进制缓存.
+
+=== 核心概念
+
+**动态链接器 (dynamic linker/loader)**:: 由内核根据 ELF 的 `PT_INTERP` 段映射的程序. 在 x86-64 glibc 系统上通常是 `/lib64/ld-linux-x86-64.so.2`, 负责加载依赖库, 重定位符号并跳转到程序入口.
+
+**SONAME**:: 共享库的运行时标识符, 存放在 ELF 动态段的 `DT_SONAME` 标签中, 形如 `libfoo.so.1`. 依赖方在 `DT_NEEDED` 中记录的是 SONAME, 而不是真实文件名.
+
+**DT_NEEDED**:: 可执行文件或共享库对其他共享库的直接依赖记录, 值通常是对应的 SONAME.
+
+**ldconfig**:: 位于 `/sbin/ldconfig` 的用户态工具. 它读取配置中的目录列表, 扫描共享库, 维护 SONAME 符号链接, 并把候选库写入 `/etc/ld.so.cache`.
+
+**ld.so.cache**:: 二进制缓存文件, 按 SONAME 排序存储候选库的路径, ABI 标志和硬件能力信息. 由 ldconfig 生成, 动态链接器只读.
+
+**ld.so.conf**:: 告诉 ldconfig 需要扫描哪些目录的配置文件. 现代发行版通过 `include /etc/ld.so.conf.d/*.conf` 把配置拆分到多个片段文件.
+
+[cols="3,2,3"]
+|===
+| 路径 | 角色 | 说明
+
+| `/sbin/ldconfig` | 工具 | 以 root 身份运行, 重建链接与缓存
+
+| `/etc/ld.so.conf` | 配置 | 库目录列表, 支持 `include` 通配符
+
+| `/etc/ld.so.conf.d/*.conf` | 配置片段 | 各软件包独立维护的目录配置
+
+| `/etc/ld.so.cache` | 缓存 | 供 ld.so 快速查找, 不要手工编辑
+
+| `/etc/ld.so.cache~` | 临时文件 | ldconfig 写入缓存过程中使用的临时文件
+
+| `/var/cache/ldconfig/aux-cache` | 辅助缓存 | 记录已扫描文件的 inode, ctime 等信息, 加速下次重建
+
+| `/lib64/ld-linux-x86-64.so.2` | 动态链接器 | x86-64 glibc 动态链接器入口
+|===
+
+[[soname-and-symlink-chain]]
+=== 共享库的命名与 SONAME
+
+一个符合规范的共享库安装后通常形成三级符号链接:
+
+[source,shell]
+----
+libfoo.so -> libfoo.so.1 -> libfoo.so.1.2.3
+----
+
+其中 `libfoo.so` 是链接名, 供编译期 `ld -lfoo` 查找, 通常由开发包提供. `libfoo.so.1` 是 SONAME, 供运行期动态链接器查找, 由 ldconfig 维护. `libfoo.so.1.2.3` 是真实文件.
+
+[source,shell]
+----
+# 构建共享库, 并写入 SONAME
+gcc -fPIC -shared -Wl,-soname,libfoo.so.1 -o libfoo.so.1.2.3 libfoo.c
+
+# 建立 SONAME 链接与链接名链接
+ln -s libfoo.so.1.2.3 libfoo.so.1
+ln -s libfoo.so.1 libfoo.so
+
+# 链接可执行文件, 记录的是 SONAME
+gcc main.c -L. -lfoo -o app
+----
+
+[source,shell]
+----
+$ readelf -d app | grep NEEDED
+ 0x0000000000000001 (NEEDED)  Shared library: [libfoo.so.1]
+
+$ readelf -d libfoo.so.1.2.3 | grep SONAME
+ 0x000000000000000e (SONAME)  Library soname: [libfoo.so.1]
+----
+
+SONAME 只包含**主版本号**, 其意义在于把 ABI 兼容性显式化:
+
+* **兼容升级:** 只修复缺陷或新增接口时, 修改真实文件名 (如 `libfoo.so.1.2.4`), 重新指向 `libfoo.so.1`. 依赖方记录的仍是 `libfoo.so.1`, 无需重新编译.
+* **不兼容升级:** ABI 破坏时递增主版本号, 新库使用 `libfoo.so.2`. 新旧版本可以并存, 不同应用各自加载匹配的版本.
+
+NOTE: 编译期链接器 `ld` 不读取 `/etc/ld.so.cache`, 它在 `-L` 指定目录和默认目录中查找链接名 `libfoo.so`. 因此把目录写入 `ld.so.conf` 后, 编译时仍可能需要安装开发包或用 `-L` 指定路径.
+
+WARNING: 不要跳过 SONAME 直接建立 `libfoo.so -> libfoo.so.1.2.3`. ldconfig 期望 `libfoo.so -> libfoo.so.1 -> libfoo.so.1.2.3` 的链接结构. 跳过 SONAME 会让 ldconfig 把开发链接当成另一个实现, 并在开发包卸载后留下悬空链接, 导致运行期加载失败.
+
+[[runtime-search-order]]
+=== 运行时查找顺序
+
+动态链接器解析 `DT_NEEDED` 时按固定顺序查找, `/etc/ld.so.cache` 只是其中一环:
+
+[cols="1,3,4"]
+|===
+| 顺序 | 查找位置 | 说明
+
+| 0 | 依赖名含 `/`
+| 直接按路径加载, 不进入后续流程
+
+| 1 | `DT_RPATH`
+| 仅当二进制没有 `DT_RUNPATH` 时生效, 作用于整棵依赖树
+
+| 2 | `LD_LIBRARY_PATH`
+| 仅非安全执行模式下生效; setuid/setgid 程序会忽略
+
+| 3 | `DT_RUNPATH`
+| 仅作用于当前对象的直接依赖, 不向子依赖传递
+
+| 4 | `/etc/ld.so.cache`
+| ldconfig 生成的缓存; 使用 `-z nodefaultlib` 链接时跳过默认目录条目
+
+| 5 | `/lib`, `/usr/lib` (或 `lib64` 目录)
+| 兜底目录; 使用 `-z nodefaultlib` 链接时跳过
+|===
+
+几点补充:
+
+* 现代 GNU ld 默认生成 `DT_RUNPATH`; 需要旧的 `DT_RPATH` 时添加 `-Wl,--disable-new-dtags`.
+* 路径中的 `$ORIGIN`, `$LIB`, `$PLATFORM` 会被动态链接器展开. 例如 `-Wl,-rpath,'$ORIGIN/../lib'` 让程序总能找到相邻目录中的库, 适合免安装的绿色部署.
+* 以 setuid/setgid 或 capabilities 运行时, 动态链接器进入安全执行模式, 会忽略 `LD_LIBRARY_PATH`, `LD_PRELOAD`, `LD_AUDIT` 等环境变量.
+
+[plantuml, "ld.so 共享库查找流程", format=png]
+----
+@startuml
+start
+:读取 DT_NEEDED 中的依赖名;
+if (依赖名包含 / ?) then (是)
+  :按路径直接加载;
+else (否)
+  if (DT_RPATH 存在且无 DT_RUNPATH ?) then (是)
+    :在 RPATH 目录中查找;
+  elseif (LD_LIBRARY_PATH 存在且非安全模式 ?) then (是)
+    :在环境变量目录中查找;
+  elseif (DT_RUNPATH 存在 ?) then (是)
+    :在 RUNPATH 目录中查找;
+  elseif (/etc/ld.so.cache 命中 ?) then (是)
+    :取缓存中记录的路径;
+  elseif (默认目录命中 ?) then (是)
+    :在 /lib 或 /usr/lib 中查找;
+  else (否)
+    :报错 cannot open shared object file;
+    stop
+  endif
+endif
+:加载共享对象并递归解析其 DT_NEEDED;
+stop
+@enduml
+----
+
+[[ldconfig-workflow]]
+=== ldconfig 工作原理
+
+ldconfig 的核心流程可以概括为八个步骤:
+
+. **解析配置:** 读取 `/etc/ld.so.conf`, 逐行解析目录, `include` 指令按 glob 展开; 再叠加内置信任目录 `/lib`, `/usr/lib` 或 `/lib64`, `/usr/lib64`. 重复目录按 `(dev, inode)` 去重.
+. **扫描目录:** 只处理命名匹配 `lib*.so*` 或 `ld-*.so*` 的文件与符号链接, 跳过 `.dpkg-new`, `.dpkg-tmp`, `.#prelink#`, 含 `;` 等包管理器临时文件, 忽略静态库和普通文件. 若目录下存在 `glibc-hwcaps` 子目录, 也会登记并扫描其能力子目录.
+. **读取 ELF 元数据:** 解析 ELF 动态段, 读取 `DT_SONAME`; 库未设置 SONAME 时以文件名作为 SONAME. 同时记录 ABI 标志, 如架构, ELF class 和 libc 类型, 以及 ISA level 与硬件能力信息.
+. **同目录去重:** 同一目录内出现多个相同 SONAME 的库时, 优先保留普通文件而非符号链接; 若类型相同, 按版本号自然比较, 保留较新的实现.
+. **维护 SONAME 链接:** 为每个真实库文件在所在目录创建 `<soname> -> <real file>` 的相对符号链接. 链接已存在且指向正确时跳过, 指向错误或悬空时重建. 它不会创建 `libfoo.so` 开发链接, 也不建立链接指向链接.
+. **构建缓存:** 普通目录下, 缓存条目记录 `<目录>/<SONAME>` 路径, 依赖上一步的符号链接间接指向真实文件; `glibc-hwcaps` 子目录下不创建链接, 直接记录真实文件路径. 条目按 SONAME, ABI 标志和 hwcaps 排序, 字符串统一写入共享字符串表.
+. **原子替换:** 缓存先写入临时文件 `/etc/ld.so.cache~`, 设置权限 `0644`, 再通过 `rename` 原子替换 `/etc/ld.so.cache`. 正在启动的 ld.so 要么读到旧缓存, 要么读到新缓存, 不会看到写了一半的文件.
+. **更新辅助缓存:** 把每个库的 `(dev, inode, ctime, size)` 与 SONAME 的映射写入 `/var/cache/ldconfig/aux-cache`. 下次运行时, 元数据未变化的文件可以跳过昂贵的 ELF 解析; 使用 `-i` 可忽略该文件并全量扫描.
+
+[plantuml, "ldconfig 工作流程", format=png]
+----
+@startuml
+start
+:解析 /etc/ld.so.conf 与 ld.so.conf.d;
+:合并内置信任目录并去重;
+repeat
+  :遍历目录, 匹配 lib*.so* 与 ld-*.so*;
+  if (有效的 ELF 共享对象 ?) then (是)
+    :读取 DT_SONAME, 缺失时使用文件名;
+    :同目录同 SONAME 去重, 保留较新实现;
+    :维护 SONAME 符号链接;
+    :生成缓存条目;
+  else (否)
+    :忽略;
+  endif
+repeat while (还有目录 ?) is (是)
+:按 SONAME 与 hwcaps 排序;
+:写入 /etc/ld.so.cache~;
+:rename 原子替换 /etc/ld.so.cache;
+:更新 aux-cache;
+stop
+@enduml
+----
+
+==== 缓存文件结构
+
+glibc 新缓存格式以 `glibc-ld.so.cache` 加版本号 `1.1` 作为文件头, 整体布局为: 固定头部, 定长条目数组, 字符串表, 可选的扩展段.
+
+[cols="2,4"]
+|===
+| 字段 | 说明
+
+| `magic` 与 `version`
+| 固定为 `glibc-ld.so.cache` 和 `1.1`, 用于识别格式与版本
+
+| `nlibs`
+| 条目数量, 即候选共享库总数
+
+| `len_strings`
+| 字符串表字节数
+
+| `flags`
+| 低 2 位记录字节序, 供 ld.so 校验缓存端序
+
+| `extension_offset`
+| 扩展段偏移, 指向 glibc-hwcaps 名称表和生成器版本信息
+
+| 条目的 `flags`
+| 库的 ABI 类型标志, 如 ELF libc6, x86-64
+
+| 条目的 `key` 与 `value`
+| 字符串表偏移, 分别指向 SONAME 与候选库路径
+
+| 条目的 `hwcap`
+| 硬件能力标签或 glibc-hwcaps 扩展索引
+|===
+
+缓存同时兼容更早的 `ld.so-1.7.0` 格式, 可用 `--format=old|new|compat` 控制输出格式. 从 glibc 2.32 起默认生成新格式.
+
+NOTE: 普通目录中缓存保存的是 `<目录>/<SONAME>` 而不是真实文件名, 这是一个有意为之的设计: 小版本升级只替换真实文件并更新 SONAME 符号链接, 缓存无需立刻重建即可继续生效. 新增 SONAME 或更改目录配置时, 仍必须重新运行 ldconfig.
+
+==== ld.so 如何使用缓存
+
+动态链接器在进程启动阶段按以下流程使用缓存:
+
+. 内核读取 ELF 的 `PT_INTERP`, 映射动态链接器并跳转过去.
+. 动态链接器解析可执行文件的 `DT_NEEDED`, 对每个不含 `/` 的依赖执行前述查找顺序.
+. 进入缓存查找阶段时, 动态链接器 `mmap` 映射 `/etc/ld.so.cache`, 校验魔数, 版本与字节序, 然后按 SONAME 在有序条目上做二分查找.
+. 命中同名条目组后, 若存在当前 CPU 支持的 glibc-hwcaps 条目, 选择优先级最高的一项; 否则选取第一个 ABI 兼容的普通条目, 取出路径并加载.
+. 新加载的库可能还有自己的 `DT_NEEDED`, 动态链接器递归执行相同流程; 同一进程中相同 SONAME 只会加载一份.
+. 缓存未命中时回退到默认目录; 仍找不到则报错 `cannot open shared object file`.
+
+缓存是**进程启动时的快照**:
+
+* ldconfig 更新缓存后, 只有新启动的进程能看到变化; 正在运行的进程继续使用已映射的共享库.
+* 已加载的库文件即使在磁盘上被删除或替换, 旧 inode 仍由映射持有, 进程不会立即崩溃.
+* 需要排查查找过程时, 可设置 `LD_DEBUG=libs` 观察每次搜索的目录与命中结果, 或用 `ldconfig -p` 查看缓存当前内容.
+
+=== 配置与常用命令
+
+`/etc/ld.so.conf` 的典型内容如下, 每行一个目录:
+
+[source,shell]
+----
+/usr/local/lib
+include /etc/ld.so.conf.d/*.conf
+----
+
+为第三方软件新增库目录时, 优先在 `/etc/ld.so.conf.d/` 下创建独立配置文件:
+
+[source,shell]
+----
+# /etc/ld.so.conf.d/myapp.conf
+/opt/myapp/lib
+----
+
+注册库目录并验证的完整流程:
+
+[source,shell]
+----
+# 1. 部署共享库, SONAME 链接会由 ldconfig 自动创建
+sudo cp libfoo.so.1.2.3 /opt/myapp/lib/
+
+# 2. 写入配置片段
+echo '/opt/myapp/lib' | sudo tee /etc/ld.so.conf.d/myapp.conf
+
+# 3. 重建链接与缓存, -v 输出处理细节
+sudo ldconfig -v
+
+# 4. 验证缓存条目
+ldconfig -p | grep libfoo
+----
+
+[source,shell]
+----
+$ ldconfig -p | grep libfoo
+	libfoo.so.1 (libc6,x86-64) => /opt/myapp/lib/libfoo.so.1
+----
+
+ldconfig 常用选项:
+
+[cols="2,4"]
+|===
+| 选项 | 作用
+
+| `-p`
+| 打印当前缓存中的目录和候选库, 不做任何修改
+
+| `-v`
+| 输出扫描的目录, 创建或修改的链接等详细信息
+
+| `-n`
+| 只处理命令行指定的目录, 不读取配置文件与信任目录; 隐含 `-N`
+
+| `-N`
+| 不重建缓存, 但仍更新符号链接
+
+| `-X`
+| 不更新符号链接, 但仍重建缓存
+
+| `-f conf`
+| 使用指定配置文件代替 `/etc/ld.so.conf`
+
+| `-C cache`
+| 使用指定缓存文件代替 `/etc/ld.so.cache`
+
+| `-r root`
+| 切换到指定根目录操作, 用于 chroot 或离线系统修复
+
+| `-i`
+| 忽略辅助缓存 `aux-cache`, 全量扫描
+
+| `-l library`
+| 手动为指定库建立链接, 仅供专家使用
+
+| `-V`
+| 显示版本信息
+|===
+
+TIP: 软件包管理器通常会自动触发 ldconfig: Debian/Ubuntu 通过 dpkg trigger 调用, RPM 系通过 `%post` 脚本调用. 只有在手工部署库, 调整配置或制作镜像时才需要显式执行.
+
+[[glibc-hwcaps]]
+=== glibc-hwcaps 与硬件能力变体
+
+glibc 2.33 起支持按 CPU 指令集能力分层存放共享库. 库目录下可以存在 `glibc-hwcaps/<level>/` 子目录, 例如:
+
+[source,shell]
+----
+/usr/lib/x86_64-linux-gnu/
+├── libc.so.6
+└── glibc-hwcaps/
+    └── x86-64-v3/
+        └── libc.so.6
+----
+
+* ldconfig 会额外扫描 `glibc-hwcaps/` 下的子目录, 为同一 SONAME 生成带 hwcaps 标记的缓存条目.
+* 这些条目排在普通条目之前, ld.so 根据当前 CPU 支持的最高等级选择最匹配的版本, 不支持的条目直接跳过.
+* `glibc-hwcaps` 子目录中不创建 SONAME 符号链接, 缓存直接记录真实文件名.
+
+=== 常见问题与排查
+
+[cols="3,3,3"]
+|===
+| 现象 | 原因 | 处理
+
+| `error while loading shared libraries: libfoo.so.1`
+| 缓存与默认目录中都没有该 SONAME
+| 确认目录已写入 `ld.so.conf.d` 并执行 `sudo ldconfig`, 用 `ldconfig -p` 与 `LD_DEBUG=libs` 验证
+
+| 修改配置后仍然找不到库
+| 未重建缓存, 或配置中的目录拼写错误
+| 执行 `sudo ldconfig -v`, 检查输出中的目录以及 `Can't open directory` 提示
+
+| 库文件存在但缓存中没有记录
+| 文件名不匹配 `lib*.so*`, 或它不是 ELF 共享库
+| 使用规范的 `lib<name>.so.<version>` 命名, 并用 `file` 或 `readelf` 确认 ELF 类型
+
+| `libfoo.so.1 is not a symbolic link`
+| 同名普通文件占用了 SONAME 位置, ldconfig 拒绝覆盖
+| 移走冲突文件, 重新运行 ldconfig
+
+| setuid 程序找不到 `LD_LIBRARY_PATH` 中的库
+| 安全执行模式忽略该环境变量
+| 写入 `ld.so.conf.d` 并运行 ldconfig, 或在链接时设置 RUNPATH
+|===
+
+常见误区:
+
+* **手工编辑缓存:** `/etc/ld.so.cache` 是二进制文件, 手工修改无效且容易损坏, 应始终改配置后重跑 ldconfig.
+* **忽略目录顺序:** 同一 SONAME 在多个目录出现时, 缓存会保留多个候选条目, 动态链接器优先匹配先扫描到的目录. 应避免在多个配置目录中放置同名冲突库.
+* **误以为只影响新进程:** ldconfig 确实不会改变已运行进程的映射, 排查运行中服务的问题时需要重启进程或使用 `dlopen` 重新加载.
+* **在配置中放入全局可写目录:** 这相当于允许任意用户替换系统共享库, 是典型的提权风险.
+
+=== 安全注意事项
+
+* **控制配置目录权限:** `/etc/ld.so.conf` 中的目录会被索引并以较高优先级参与查找. 切勿把全局可写目录加入配置, ldconfig 也应以 root 身份在可信环境中运行.
+* **谨慎使用 `LD_LIBRARY_PATH`:** 它的优先级高于缓存, 且可被普通用户注入. 生产环境应通过配置和 `RUNPATH` 管理依赖, 不要依赖环境变量.
+* **利用安全执行模式:** setuid/setgid 与 capabilities 程序会自动忽略 `LD_LIBRARY_PATH`, `LD_PRELOAD`, `LD_AUDIT` 等变量, 避免运行时库被劫持.
+
+=== 总结
+
+* ldconfig 是用户态缓存构建工具, 在包安装或目录调整后运行, 不参与编译期链接, 也不是常驻服务.
+* 它的两项核心职责是维护 SONAME 符号链接和生成 `/etc/ld.so.cache`.
+* 缓存按 SONAME 排序, 记录 `<目录>/<SONAME>` 路径与 ABI, hwcaps 信息, 通过临时文件加 `rename` 原子替换.
+* 运行时查找顺序为: 含斜杠路径 > `DT_RPATH` > `LD_LIBRARY_PATH` > `DT_RUNPATH` > 缓存 > 默认目录.
+* 新增库目录的标准流程: 在 `ld.so.conf.d` 写入配置, 执行 `sudo ldconfig`, 再用 `ldconfig -p` 与 `ldd` 验证.
+* 遵循 `libfoo.so -> libfoo.so.1 -> libfoo.so.1.2.3` 的链接规范, 并按 ABI 兼容性变更 SONAME.

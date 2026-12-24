@@ -1,0 +1,521 @@
+[[shader-principles]]
+== 着色器原理讲解
+
+从 Vulkan 的 SPIR-V 到 WebGPU 的 WGSL, 现代图形 API 的渲染能力几乎全部由着色器决定. 着色器不是"运行在 GPU 上的 C 语言", 而是一套受 SIMT 执行模型, 固定功能管线与资源绑定约束的程序模型. 不先理解这些约束, 代码虽然能编译通过, 却容易出现分支发散, 采样结果异常, 提前深度测试失效与跨平台色彩偏差.
+
+本文从 GPU 执行模型出发, 讲解着色器在渲染管线中的位置, 编译链, 数据通道, 光栅化插值, 片元执行细节与跨 API 差异. 各 API 的具体用法见 Vulkan, WebGL 与 WebGPU 讲解.
+
+参考: <<图形学/vulkan讲解.adoc#, Vulkan讲解>>, <<Web/webgl讲解.adoc#, WebGL讲解>>, <<Web/webgpu讲解.adoc#, WebGPU讲解>>
+
+[[shader-what]]
+=== 着色器是什么
+
+着色器 (Shader):: 在 GPU 上按数据并行方式执行, 由图形 API 或计算 API 调度的程序, 每次执行处理一个顶点, 一个片元或一个计算线程的数据.
+调用 (Invocation):: 着色器的一次执行实例. 顶点数决定顶点着色器的调用次数, 光栅化产生的片元数决定片元着色器的调用次数.
+片元 (Fragment):: 光栅化产生的一个候选像素. 它经过深度, 模板测试与混合后才可能成为最终像素, 开启多重采样时一个像素可对应多个片元.
+SIMT:: Single Instruction, Multiple Threads, GPU 的基本执行模型: 一组调用共享同一条指令流, 各自持有独立的寄存器与数据.
+
+着色器语言没有动态内存分配, 不支持递归, 也不能调用系统接口, 只能通过绑定的资源读写数据. 这些限制换来大规模并行吞吐量, 也决定了着色器的写法: 用算术代替分支, 用查表代替循环, 把依赖执行顺序的逻辑拆到多个 pass.
+
+图形管线中由着色器执行的阶段如下:
+
+[options="header",cols="3,3,6"]
+|===
+|阶段 |调用粒度 |职责
+
+|顶点着色器 (Vertex Shader)
+|每个顶点一次
+|把顶点变换到裁剪空间, 输出供后续阶段插值的属性
+
+|曲面细分控制/评估 (Tessellation)
+|每个 patch 或控制点一次
+|把粗略的控制网格细分为更密的几何
+
+|几何着色器 (Geometry Shader)
+|每个图元一次
+|增删图元, 输出新的顶点序列
+
+|片元着色器 (Fragment Shader)
+|每个片元一次, 含辅助调用
+|计算颜色与深度, 决定是否丢弃片元
+
+|计算着色器 (Compute Shader)
+|每个线程一次
+|通用并行计算, 不经过图形管线
+
+|===
+
+NOTE: WebGL 2.0 只有顶点与片元两个可编程阶段; WebGPU 在此基础上增加计算着色器, 但没有几何与曲面细分. Direct3D 12, Vulkan 与 OpenGL 4.6 支持几何着色器与曲面细分; Metal 提供曲面细分与网格着色器, 没有几何着色器.
+
+[[shader-execution]]
+=== GPU 执行模型
+
+GPU 把顶点或片元的调用按固定大小分组, 不直接调度单个调用:
+
+* **Warp / Wavefront:** NVIDIA 称为 warp, 通常 32 个调用; AMD 称为 wavefront, 32 或 64 个调用. 组内调用共享指令流, 但各自拥有独立寄存器, 这就是 SIMT.
+* **分支发散:** 当同一组调用走向不同分支, 硬件依次执行每条路径, 并用执行掩码屏蔽不参与该路径的调用, 总耗时接近各路径之和. Volta 之后的独立线程调度可以缓解, 但组内分歧仍会浪费算力.
+* **无分支写法:** `mix`, `step`, `clamp`, `smoothstep` 通常比控制流更快, 也更容易被编译器调度.
+* **延迟掩盖:** 调度器在多个 warp 间切换以隐藏纹理采样与显存访问延迟. 每个调用占用寄存器过多会降低驻留 warp 数(占用率), 吞吐量随之下降.
+* **无执行顺序保证:** 调用之间不能假设先后关系, 也不能直接共享寄存器; 只有计算着色器的同一工作组能通过共享内存与屏障协作.
+
+[options="header",cols="2,4,4"]
+|===
+|维度 |CPU 线程 |GPU 调用
+
+|调度粒度
+|单个线程
+|32 或 64 个调用组成 warp 或 wavefront
+
+|寄存器
+|每线程独立, 受栈空间限制
+|每调用独立, 数量有限且直接影响占用率
+
+|分支代价
+|预测执行, 代价较低
+|组内发散时各路径串行执行
+
+|内存模型
+|缓存与虚拟内存
+|显式资源绑定, 无动态分配
+
+|同步方式
+|锁与原子操作通用
+|屏障与工作组共享内存
+
+|===
+
+[[shader-pipeline]]
+=== 图形管线中的着色器
+
+[plantuml, "可编程图形管线", format=png]
+----
+@startuml
+left to right direction
+rectangle "顶点缓冲区\n与顶点属性" as VB
+rectangle "顶点着色器\n(可编程)" as VS #LightGreen
+rectangle "图元装配\n与裁剪" as PA
+rectangle "光栅化\n与插值" as RS
+rectangle "片元着色器\n(可编程)" as FS #LightGreen
+rectangle "逐片元操作\n深度/模板/混合" as OM
+rectangle "渲染目标" as RT
+
+VB --> VS
+VS --> PA
+PA --> RS
+RS --> FS
+FS --> OM
+OM --> RT
+@enduml
+----
+
+各阶段职责:
+
+. **顶点着色器:** 读取顶点属性, 输出裁剪空间坐标 `gl_Position` 与需要插值的变量. 被多个三角形共享的顶点由索引缓冲复用, 只执行一次.
+. **图元装配与裁剪:** 固定功能阶段, 把顶点拼成三角形或线段, 在裁剪空间按视锥体裁剪, 裁剪产生的新顶点会插值出属性.
+. **光栅化:** 把图元映射到像素网格, 计算重心坐标, 判断覆盖的片元, 并对顶点输出做插值.
+. **片元着色器:** 对每个片元执行, 输出颜色与深度, 可以丢弃片元.
+. **逐片元操作:** 深度测试, 模板测试, 混合与写掩码, 最终写入渲染目标.
+
+计算着色器不在图形管线中: 它通过全局索引与工作组索引直接寻址缓冲区与图像, 由 `dispatch` 启动, 常用于后处理, 粒子模拟, 视锥剔除与 GPU 驱动的渲染. 计算着色器没有固定功能阶段, 工作组内的共享内存协作依赖显式屏障.
+
+[[shader-language]]
+=== 着色器语言与编译链
+
+[options="header",cols="2,3,5"]
+|===
+|语言 |使用方 |编译产物
+
+|GLSL
+|OpenGL 4.6, Vulkan
+|OpenGL 用驱动内部格式, Vulkan 用 SPIR-V
+
+|GLSL ES
+|WebGL 2.0 (3.00), OpenGL ES 3.2 (3.20)
+|浏览器经 ANGLE 转换为平台后端格式
+
+|HLSL
+|Direct3D 12, Shader Model 6.x
+|DXIL
+
+|MSL
+|Metal
+|AIR
+
+|WGSL
+|WebGPU
+|由实现转换为 SPIR-V, HLSL 或 MSL
+
+|Slang
+|跨平台源码级着色语言
+|SPIR-V, DXIL, Metal 等
+
+|===
+
+编译链通常分为三段:
+
+. **前端:** 词法分析, 语法分析, 类型与语义检查, 生成中间表示. 精度声明, 资源绑定, 整数插值变量必须 `flat` 等约束都在这一步检查.
+. **中间表示:** Vulkan 使用 SPIR-V, Direct3D 12 使用 DXIL, Metal 使用 AIR. 中间表示采用 SSA 形式, 与源语言无关, 仍保留足够信息供后端优化.
+. **后端:** 驱动把中间表示降级为具体 GPU 的指令集, 完成指令选择, 寄存器分配与调度. 同一份 SPIR-V 在不同驱动上生成的机器码并不相同.
+
+**离线编译:** 现代 API 在构建期把源语言编译为 SPIR-V 或 DXIL, 运行期只做后端降级. 好处是语法与类型错误在发布前暴露, 也省去运行时解析文本的开销. 但机器码仍依赖 GPU 架构与驱动版本, 所以管线缓存 (Pipeline Cache) 与 SPIR-V 校验依然必要.
+
+**着色器变体:** 材质系统用宏组合生成变体, 变体数随特性数量指数增长, 带来编译时间与包体膨胀. 常用缓解手段:
+
+* 用特化常量把取值推迟到管线创建阶段, 让一份 SPIR-V 派生多个变体.
+* 把变化不频繁的特性改为 uniform 分支, 用少量运行时分支换取变体数量下降.
+* 异步编译管线, 如 WebGPU 的 `createRenderPipelineAsync`, 避免首帧卡顿.
+
+[[shader-data]]
+=== 数据通道: CPU 与 GPU 的契约
+
+着色器只能读写绑定到管线的资源, 数据按更新频率与作用范围分为以下几类:
+
+[options="header",cols="2,2,2,5"]
+|===
+|通道 |更新频率 |作用范围 |GLSL 写法
+
+|顶点属性 (attribute)
+|每个顶点
+|顶点着色器
+|`layout(location = 0) in vec3 aPos;`
+
+|实例属性
+|每个实例
+|顶点着色器
+|`glVertexAttribDivisor` 或管线步进模式
+
+|uniform / 推送常量
+|每次绘制
+|所有图形阶段
+|`uniform mat4 uMvp;` / `layout(push_constant)`
+
+|uniform 缓冲 (UBO)
+|每帧或每批
+|所有图形阶段
+|`layout(std140) uniform Scene { ... };`
+
+|存储缓冲 (SSBO)
+|任意时机
+|图形与计算阶段
+|`layout(std430) buffer Data { ... };`
+
+|纹理与采样器
+|材质级
+|所有阶段
+|`uniform sampler2D uTex;`
+
+|插值变量
+|光栅化生成
+|顶点到片元
+|`out vec3 vNormal;` / `in vec3 vNormal;`
+
+|内置变量
+|由 API 提供
+|特定阶段
+|`gl_Position`, `gl_FragCoord`, `gl_VertexID`
+
+|===
+
+**按更新频率组织数据:** 每帧变化的相机矩阵, 每批变化的材质参数, 每个实例变化的变换, 应分别放入不同层的缓冲与实例属性, 避免整个缓冲区每帧重传.
+
+**内存布局是常见错误来源:** UBO 与 SSBO 有严格的对齐规则, CPU 端结构体必须与着色器端逐字段一致:
+
+* std140 中 `vec3` 按 16 字节对齐, 数组元素步长与结构体大小都向上取整到 16 的倍数.
+* std430 取消数组与结构体的 16 字节取整, 但 `vec3` 的基对齐仍为 16 字节.
+* WGSL 的 uniform 地址空间要求数组步长与结构体对齐按 16 字节取整, 成员按自然对齐排列.
+* HLSL 常量缓冲按 16 字节寄存器打包, 单个变量不能跨寄存器边界.
+
+下面的 WGSL 结构体在 uniform 地址空间中占 32 字节:
+
+[source,wgsl]
+----
+struct Params {          // 实际布局:
+  scale: vec2f,         // offset 0, size 8, padding 8
+  color: vec4f,         // offset 16, size 16
+};                       // total 32
+----
+
+CPU 端缓冲必须按相同规则填充, 否则字段会整体错位. 出现渲染结果异常时, 先核对各成员的偏移与总大小.
+
+顶点与片元之间的一次完整数据传递:
+
+[source,glsl]
+----
+#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;          // <1>
+layout(location = 1) in vec2 aUv;
+
+layout(std140) uniform Scene {
+    mat4 viewProj;                          // <2>
+};
+
+out vec2 vUv;                               // <3>
+
+void main() {
+    vUv = aUv;
+    gl_Position = viewProj * vec4(aPos, 1.0);
+}
+----
+<1> `location` 与顶点缓冲的属性描述一一对应, 与变量名无关.
+<2> std140 的 `mat4` 占 64 字节, 每列 16 字节, 不需要额外填充.
+<3> `out` 变量在光栅化阶段插值, 片元着色器用同 `location` 的 `in` 接收.
+
+[source,glsl]
+----
+#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform sampler2D uTex;                     // <1>
+out vec4 oColor;
+
+void main() {
+    vec4 c = texture(uTex, vUv);            // <2>
+    if (c.a < 0.1) {
+        discard;                            // <3>
+    }
+    oColor = c;
+}
+----
+<1> 采样器是一个 uniform, 值通常是纹理单元编号, 不是纹理对象本身.
+<2> 隐式导数采样会读取 mipmap, 因此必须位于一致控制流中.
+<3> `discard` 会破坏提前深度测试, 植被与半透明裁剪应谨慎使用.
+
+[[shader-raster]]
+=== 光栅化与插值
+
+顶点着色器只给出顶点上的属性, 片元上看到的属性由光栅化阶段插值得到. 对三角形而言, 硬件计算片元中心的屏幕空间重心坐标 stem:[lambda_1, lambda_2, lambda_3], 满足 stem:[lambda_1 + lambda_2 + lambda_3 = 1].
+
+默认的 `smooth` 插值是**透视正确**的:
+
+[stem]
+++++
+a = {lambda_1 a_1 / w_1 + lambda_2 a_2 / w_2 + lambda_3 a_3 / w_3} / {lambda_1 / w_1 + lambda_2 / w_2 + lambda_3 / w_3}
+++++
+
+其中 stem:[a_i] 是顶点属性, stem:[w_i] 是裁剪空间坐标的 w 分量. 透视投影后 stem:[1 / w] 在屏幕空间呈线性, 因此硬件先线性插值 stem:[a_i / w_i] 与 stem:[1 / w_i], 再相除得到正确结果. 直接做屏幕空间插值会让纹理在透视下扭曲, 即早期硬件常见的仿射纹理映射瑕疵.
+
+如果不做透视校正, 则是屏幕空间线性插值:
+
+[stem]
+++++
+a_"linear" = lambda_1 a_1 + lambda_2 a_2 + lambda_3 a_3
+++++
+
+插值限定符控制具体行为:
+
+* **`smooth`:** 默认值, 透视正确插值, 适用于位置, 法线, 纹理坐标等三维空间中定义的属性.
+* **`flat`:** 不插值, 直接取图元某个顶点的值. 整数类型的插值变量必须使用 `flat`.
+* **`noperspective`:** 屏幕空间线性插值. WGSL 写作 `@interpolate(linear)`, 适合 UI 顶点坐标等本来就定义在屏幕空间的属性.
+* **`centroid` / `sample`:** 多重采样时把插值点选在覆盖区域或采样点上, 避免边缘处插值出三角形外的值.
+
+片元着色器的内置输入也来自光栅化:
+
+* `gl_FragCoord.xy` 是窗口坐标, 无多重采样时位于像素中心, 即 stem:[x + 0.5, y + 0.5].
+* `gl_FragCoord.z` 是插值后的深度, 可直接用于深度比较.
+* `gl_FrontFacing` 标记片元属于正面还是背面, 用于双面光照.
+
+[[shader-fragment]]
+=== 片元着色器的执行细节
+
+==== 2x2 像素块与辅助调用
+
+GPU 以 2x2 像素块 (Quad) 为单位执行片元着色器. 即使三角形只覆盖其中一个像素, 同块的其余三个像素也会作为**辅助调用** (Helper Invocation) 执行, 以保证导数指令能取到相邻像素的数据. 辅助调用的结果不会写回渲染目标, 但照样消耗算力与纹理带宽; 远处植被, 头发等由大量小三角形构成的场景因此代价很高.
+
+以 2x2 块为单位执行的原因与导数指令有关:
+
+* `dFdx` 与 `dFdy` (HLSL 为 `ddx`/`ddy`, WGSL 为 `dpdx`/`dpdy`) 通过块内相邻调用的值做差分, 近似屏幕空间偏导数.
+* 导数用于计算纹理采样的 mipmap 级别, 重建法线, 做边缘检测等屏幕空间效果.
+* 导数只在 2x2 块内控制流一致时有定义. 在非一致分支中调用隐式导数采样 (如 GLSL 的 `texture`), 结果可能错误; WGSL 会直接报错, 必须改用 `textureSampleLevel` 或 `textureSampleGrad`.
+
+==== 提前深度测试
+
+硬件可以把深度测试安排在片元着色器之前或之后, 取决于实现与着色器行为:
+
+* 当片元着色器不写深度, 不使用 `discard`, 也没有存储写入副作用时, 硬件通常可以先做深度测试, 跳过被遮挡片元的着色计算.
+* 写入 `gl_FragDepth` 后深度值要到着色结束才确定, 提前测试无法使用; 半透明混合同样要求按绘制顺序处理, 不能跳过被遮挡片元.
+* GLSL 可用 `layout(early_fragment_tests) in;` 显式要求深度与模板测试在着色之前执行, 这会改变 `discard` 与遮挡查询的统计语义, 使用前需确认.
+* Tile-Based GPU 上, 提前测试失效还会破坏整块 tile 的隐藏面消除, 代价比桌面 GPU 更大.
+
+==== discard 与混合
+
+* `discard` 不是终止线程, 而是屏蔽当前调用对渲染目标的写入; 同一 warp 的其他调用继续执行.
+* 不透明裁剪优先用深度预通道 (Depth Prepass) 或 alpha-to-coverage, 避免依赖 `discard`.
+* 混合在逐片元操作阶段完成, 与绘制顺序有关. 半透明物体需要从远到近排序并关闭深度写入.
+* 预乘 alpha 的源因子用 `ONE`, 目标因子用 `ONE_MINUS_SRC_ALPHA`; 非预乘 alpha 用 `SRC_ALPHA` 与 `ONE_MINUS_SRC_ALPHA`. 两种模式混用会出现边缘发黑或发白.
+
+[[shader-precision]]
+=== 精度与色彩空间
+
+**浮点精度:** GLSL ES 的片元着色器没有默认浮点精度, 必须在文件顶部声明:
+
+[source,glsl]
+----
+precision highp float;
+----
+
+* 顶点位置, 深度, 世界坐标用 `highp` (通常 fp32).
+* 颜色与 UV 在验证过的设备上可用 `mediump` (常为 fp16), 以降低寄存器与带宽占用.
+* `mediump` 下的除法, 归一化与累加容易产生可见误差, 光照法线与深度应保持 `highp`.
+* 精度不足的深度缓冲会产生深度冲突 (Z-Fighting), 表现为表面闪烁.
+
+**深度精度分布:** 透视投影后的深度是非线性的, 精度集中在近平面附近:
+
+* 近平面不要盲目设为很小的值, 推到场景实际最小值可显著减少远处深度冲突.
+* 浮点深度缓冲配合反转 Z (Reversed-Z): 近处深度为 1, 远处为 0, 深度比较改为 `greater`, 有效精度可提高数倍.
+* 24 位或 32 位深度格式比 16 位格式更能抵抗冲突.
+
+**线性空间与 sRGB:**
+
+* 光照计算必须在线性空间进行. 纹理存储 sRGB 编码时, 应在采样时由硬件解码, 如 `SRGB8_ALPHA8` 纹理格式, WebGPU 的 `*-srgb` 视图格式.
+* 最终颜色写入 sRGB 渲染目标时由硬件编码, 或手动做 gamma 编码; 漏掉这一步会让暗部偏亮, 对比度下降.
+* 混合也应尽量在线性空间进行, 直接混合 sRGB 值会让半透明叠加变暗.
+* 预乘 alpha 能避免双线性过滤在透明边缘把颜色与透明度混合得发暗.
+
+**原理:** sRGB 编码让暗部占用更多码值, 符合人眼感知特性; 光照模型中的加乘基于线性叠加, 两者不能混用.
+
+[[shader-shading]]
+=== 典型着色计算
+
+Blinn-Phong 光照示例:
+
+[source,glsl]
+----
+#version 300 es
+precision highp float;
+
+in vec3 vNormal;
+in vec3 vWorldPos;
+uniform vec3 uLightPos;
+uniform vec3 uViewPos;
+uniform vec3 uColor;
+out vec4 oColor;
+
+void main() {
+    vec3 n = normalize(vNormal);                       // <1>
+    vec3 l = normalize(uLightPos - vWorldPos);         // <2>
+    vec3 v = normalize(uViewPos - vWorldPos);
+    vec3 h = normalize(l + v);                         // <3>
+    float diff = max(dot(n, l), 0.0);
+    float spec = pow(max(dot(n, h), 0.0), 64.0);
+    oColor = vec4(uColor * diff + vec3(spec), 1.0);
+}
+----
+<1> 插值后的法线长度会缩短, 必须在片元着色器中重新归一化.
+<2> 法线, 光照方向与视线方向必须处于同一坐标空间.
+<3> 半角向量把镜面反射化简为一次点积与幂运算, 避免逐片元计算反射向量.
+
+需要注意的细节:
+
+* **法线矩阵:** 模型矩阵包含非均匀缩放时, 法线要用法线矩阵 stem:[N = (M_(3 xx 3)^(-1))^T] 变换, 直接乘模型矩阵会得到错误方向.
+* **插值与归一化:** 顶点法线插值后长度会缩短, 不归一化会导致光照变暗与高光偏移.
+* **坐标空间:** 世界空间与视图空间任选其一, 但所有向量必须一致, 法线变换最容易遗漏.
+* **PBR:** 现代材质使用基于物理的 BRDF, 如 Cook-Torrance 模型配合 GGX 法线分布与 Schlick 菲涅尔近似, 以金属度与粗糙度参数化. 模型可以替换, 线性空间与正确法线始终是前提.
+
+[[shader-performance]]
+=== 性能与常见坑
+
+性能要点:
+
+* **减少过度绘制:** 不透明物体从近到远绘制, 充分利用提前深度测试; UI 与特效最后绘制.
+* **纹理采样:** 开启 mipmap 与各向异性过滤; 循环内不采样; 多张纹理打包到图集; 避免依赖隐式导数的复杂采样.
+* **控制分支:** 分支尽量在 warp 内一致; 简单条件改用 `mix`, `step`, `smoothstep`, `clamp`.
+* **减少插值变量:** 移动端插值变量占用 tile 带宽, 只传递片元真正需要的分量; 法线可压缩为两个分量再重建.
+* **合理使用低精度:** 颜色与 UV 在验证通过后使用 `mediump`, 位置与深度保持 `highp`.
+* **控制变体数量:** 减少宏组合, 合理使用特化常量, 异步编译管线.
+
+常见现象与排查方向:
+
+[options="header",cols="3,5"]
+|===
+|现象 |原因与处理
+
+|画面全黑
+|检查裁剪空间 z 范围, 三角形绕序与面剔除, 属性 location 与步长, 片元着色器是否缺少精度声明
+
+|深度闪烁
+|近平面过小或深度精度不足, 调整近平面或改用反转 Z
+
+|纹理上下颠倒
+|OpenGL 与 WebGL 的纹理原点在左下, Direct3D, Vulkan, Metal 与 WebGPU 在左上, 上传时翻转或调整 UV
+
+|颜色发灰或过暗
+|sRGB 与线性空间混用, 检查纹理格式与渲染目标格式
+
+|法线光照变暗
+|插值法线未归一化, 或法线矩阵未使用逆转置
+
+|透明边缘发黑
+|预乘 alpha 与非预乘 alpha 的混合因子不匹配
+
+|采样结果异常或编译报错
+|在非一致分支内调用隐式导数采样, 改用 `textureLod` 或 `textureSampleLevel`
+
+|画面出现噪点或黑色斑块
+|`normalize(0)`, 除零, `pow(0, 0)` 产生 NaN, 对零向量与零底数做保护
+
+|===
+
+[[shader-portability]]
+=== 跨 API 移植对照
+
+[options="header",cols="2,3,3,3"]
+|===
+|维度 |OpenGL / WebGL |Vulkan |Direct3D 12 / Metal / WebGPU
+
+|着色语言
+|GLSL 4.60 / GLSL ES 3.00
+|GLSL 编译为 SPIR-V
+|HLSL / MSL / WGSL
+
+|裁剪空间 z
+|stem:[-1, 1]
+|stem:[0, 1]
+|stem:[0, 1]
+
+|NDC y 轴
+|向上
+|向下, 可用负高度视口翻转
+|向上
+
+|纹理坐标原点
+|左下
+|左上
+|左上
+
+|片元坐标原点
+|左下
+|左上
+|左上
+
+|顶点位置输出
+|`gl_Position`
+|`gl_Position`, 对应 SPIR-V 的 `BuiltIn Position`
+|`SV_Position` / `+[[position]]+` / `@builtin(position)`
+
+|片元颜色输出
+|自定义 `out`, WebGL 1 用 `gl_FragColor`
+|`layout(location = 0) out`
+|`SV_Target` / `+[[color(0)]]+` / `@location(0)`
+
+|资源绑定
+|`layout(binding = 0)`
+|`set` 与 `binding`
+|`register(...)` / `+[[buffer(n)]]+` / `@group` 与 `@binding`
+
+|===
+
+移植时优先在投影矩阵与 UV 生成处一次性修正差异, 不要在片元着色器里逐像素补偿, 否则既浪费算力, 也容易在后续改动中引入新的偏差.
+
+[[shader-summary]]
+=== 总结
+
+* 着色器在 GPU 上以 SIMT 方式执行, 一组调用共享指令流; 分支发散, 寄存器压力与占用率是理解性能的基础.
+* 图形管线中顶点与片元着色器最常用, 计算着色器绕过固定功能阶段, 通过工作组与屏障协作.
+* 着色器编译链分为前端, 中间表示与后端; 离线编译把错误提前到构建期, 但机器码仍依赖驱动与架构.
+* CPU 与 GPU 之间通过属性, uniform, 缓冲, 纹理与插值变量传递数据, 按更新频率分组并严格遵守对齐规则.
+* 光栅化默认做透视正确插值; 片元着色器以 2x2 像素块执行, 导数, `discard` 与写深度都会影响提前深度测试.
+* 光照必须在线性空间计算, 注意 sRGB 解码与编码, 深度精度与法线归一化.
+* 跨 API 移植要先处理裁剪空间 z, NDC y 轴, 纹理与片元坐标原点, 以及资源绑定写法.

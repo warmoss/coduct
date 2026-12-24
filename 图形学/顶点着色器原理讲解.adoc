@@ -1,0 +1,608 @@
+[[vertex-shader-principles]]
+== 顶点着色器原理讲解
+
+顶点着色器 (Vertex Shader) 是图形管线中第一个可编程阶段, 也是大多数渲染任务中必须自定义的顶点阶段. 它按顶点并行执行, 输入是顶点属性, 输出是裁剪空间坐标与若干插值变量. 看似"每个顶点乘一个矩阵"的简单模型, 实际受输入布局, 齐次裁剪, 透视除法, 顶点缓存与 SIMT 执行模型共同约束, 任一环节理解偏差都会表现为模型消失, 拉伸, 抖动或动画穿模.
+
+本文以顶点着色器的输入输出契约为线索, 讲解顶点数据组织, 坐标空间变换, 裁剪与输出语义, 内置变量, 实例化与典型顶点特效, 最后给出性能要点, 问题排查与跨 API 对照. GPU 执行模型, 光栅化插值, 精度与色彩空间等通用内容见 <<图形学/着色器原理讲解.adoc#, 着色器原理讲解>>.
+
+参考: <<图形学/着色器原理讲解.adoc#, 着色器原理讲解>>, <<图形学/vulkan讲解.adoc#, Vulkan讲解>>, <<Web/webgl讲解.adoc#, WebGL讲解>>, <<Web/webgpu讲解.adoc#, WebGPU讲解>>
+
+[[vs-what]]
+=== 顶点着色器是什么
+
+顶点着色器 (Vertex Shader):: 图形管线中第一个可编程阶段, 对每个顶点执行一次, 把顶点变换到裁剪空间, 并输出供裁剪, 光栅化与片元着色器使用的数据.
+顶点 (Vertex):: 组成点, 线, 三角形的数据单元, 至少包含位置, 还可包含法线, UV, 颜色, 骨骼索引与权重等数据.
+顶点属性 (Vertex Attribute):: 每个顶点一份的输入数据, 由顶点缓冲与属性描述共同定义.
+裁剪空间 (Clip Space):: 顶点位置输出所在的四维齐次空间, 坐标为 stem:[(x, y, z, w)], 后续裁剪与透视除法都在该空间完成.
+图元 (Primitive):: 由顶点装配成的点, 线段或三角形, 拓扑类型由绘制命令指定.
+调用 (Invocation):: 顶点着色器的一次执行; 未实例化时每个顶点调用一次, 实例化时同一顶点在每个实例中各调用一次.
+
+顶点着色器只负责逐顶点的计算, 职责边界很明确:
+
+* **能做的:** 坐标变换, 属性计算, 顶点位移, 骨骼蒙皮, 传递插值变量, 计算点大小.
+* **不能做的:** 读取相邻顶点, 增删顶点或改变图元拓扑, 使用导数指令, 丢弃图元, 动态分配内存.
+* **不宜做的:** 逐顶点做复杂光照, 大量纹理采样, 在顶点阶段向存储缓冲写入有副作用的数据.
+
+需要增删图元或访问相邻顶点时, 应使用几何着色器, 曲面细分或计算着色器, 不要在顶点着色器中用退化三角形硬凑.
+
+[[vs-pipeline]]
+=== 在管线中的位置与数据流
+
+[plantuml, "顶点着色器前后的处理流程", format=png]
+----
+@startuml
+start
+:顶点输入装配\n读取顶点缓冲, 索引缓冲与实例属性;
+:顶点着色器\n逐顶点或逐实例执行;
+:图元装配\n按拓扑连接顶点;
+:裁剪\n在齐次裁剪空间按视锥体裁剪;
+:透视除法\n齐次坐标除以 w;
+:视口变换\nNDC 到窗口坐标;
+:光栅化\n生成片元并插值属性;
+stop
+@enduml
+----
+
+顶点着色器位于顶点输入装配之后, 图元装配与裁剪之前. 它输出的是**齐次裁剪坐标**, 硬件据此完成裁剪, 透视除法与视口变换, 再把顶点输出插值到片元.
+
+[options="header",cols="2,3,5"]
+|===
+|方向 |来源或去往 |内容
+
+|输入
+|顶点输入装配
+|位置, 法线, UV, 颜色, 骨骼权重等顶点属性; 实例属性; uniform 与资源绑定
+
+|输出
+|图元装配, 裁剪与光栅化
+|`gl_Position` (齐次裁剪坐标), 点大小, 供片元插值的输出变量
+
+|===
+
+三个容易被忽略的边界条件:
+
+* **所有路径都要写 `gl_Position`:** 漏写或提前返回会得到未定义的裁剪坐标, 模型通常直接不可见.
+* **裁剪发生在透视除法之前:** 裁剪按齐次坐标判断, 顶点需要位于相机前方; 不要用负的 `w` 表示坐标, 应确保投影矩阵把有效顶点变换到 `w > 0`.
+* **输出变量按 `location` 与片元着色器匹配:** 名称可以不同, 类型与插值限定符必须一致; 整型输出必须使用 `flat`.
+
+[[vs-input]]
+=== 顶点输入与属性
+
+GPU 不解析模型文件, 只按属性描述从缓冲区取数. 一次顶点读取由三部分组成:
+
+* **缓冲区绑定:** 顶点缓冲 (VBO) 与索引缓冲 (IBO) 提供原始字节.
+* **属性描述:** 每个 `location` 的格式, 分量类型, 是否归一化, 步长 (stride) 与偏移 (offset).
+* **步进模式:** 逐顶点或逐实例, 决定读取位置如何随调用推进.
+
+交错布局把同一顶点的属性连续存放, 一次缓存行读取即可拿到位置, 法线, UV, 对顶点缓存更友好:
+
+[options="header",cols="2,2,2,5"]
+|===
+|属性 |GLSL 类型 |字节偏移 |说明
+
+|位置
+|`vec3`
+|0
+|占 12 字节, 常绑定到 `location = 0`
+
+|法线
+|`vec3`
+|12
+|紧接位置, 可压缩为 10+10+10+2 位打包或半精度
+
+|UV
+|`vec2`
+|24
+|占 8 字节, 总步长 32 字节
+
+|===
+
+对应的 WebGL 2 属性设置:
+
+[source,javascript]
+----
+const stride = 32;                                   // <1>
+gl.vertexAttribPointer(posLoc,    3, gl.FLOAT, false, stride, 0);
+gl.vertexAttribPointer(normalLoc, 3, gl.FLOAT, false, stride, 12);
+gl.vertexAttribPointer(uvLoc,     2, gl.FLOAT, false, stride, 24);
+----
+<1> 步长与偏移的单位都是字节; 偏移必须满足属性格式的对齐要求.
+
+属性布局的约束:
+
+* **步长不小于属性总大小:** 可以更大以保留对齐空间, 但偏移必须落在步长范围内.
+* **偏移与步长对齐:** 通常按 4 字节对齐; 压缩格式与整数格式按各自分量大小对齐, 以 API 校验为准.
+* **属性数量上限:** OpenGL 4.6, Vulkan, WebGL 2 与 WebGPU 至少 16 个, Direct3D 12 为 32 个; 法线, 切线, 骨骼索引与权重会快速耗尽配额.
+* **整数属性走整数读取路径:** 如 WebGL 2 的 `vertexAttribIPointer`, WebGPU 的整数格式; 用浮点路径读取会被转换, 骨骼索引等整型数据会出错.
+
+索引缓冲让多个图元引用同一份顶点数据. 硬件带有后变换顶点缓存 (Post-Transform Cache), 连续重复的索引通常只执行一次顶点着色器; 索引顺序直接影响命中率, 对大网格可用网格优化算法重排索引.
+
+[[vs-transform]]
+=== 坐标变换: 从模型空间到裁剪空间
+
+顶点着色器的核心任务是把顶点从模型空间送到裁剪空间, 经典的 MVP 变换链如下:
+
+[plantuml, "MVP 坐标变换链", format=png]
+----
+@startuml
+left to right direction
+rectangle "模型空间" as M
+rectangle "世界空间" as W
+rectangle "观察空间" as V
+rectangle "裁剪空间" as C
+rectangle "NDC" as N
+rectangle "窗口空间" as S
+
+M --> W : 模型矩阵 M
+W --> V : 视图矩阵 V
+V --> C : 投影矩阵 P
+C --> N : 透视除法
+N --> S : 视口变换
+@enduml
+----
+
+写成公式:
+
+[stem]
+++++
+p_"clip" = P * V * M * p_"model"
+++++
+
+[stem]
+++++
+p_"ndc" = (x_"clip" / w_"clip", y_"clip" / w_"clip", z_"clip" / w_"clip")
+++++
+
+模型矩阵把模型坐标变换到世界坐标, 视图矩阵把世界坐标变换到相机坐标, 投影矩阵把相机坐标投影到裁剪空间. 透视投影的 `w` 分量通常等于视图空间深度的相反数, 透视除法后才呈现近大远小; 正交投影的 `w` 恒为 1, 除法不改变坐标.
+
+**矩阵顺序不能写反:** 列向量约定下是 stem:[P * V * M], 书写顺序看上去像从 P 走到 M, 实际先乘 M. 在 CPU 端合并为 `viewProj * model` 可以减少每个顶点的矩阵乘法, 但合并顺序必须正确.
+
+**法线矩阵:** 位置用模型矩阵变换, 法线必须用模型矩阵左上 3x3 的逆转置:
+
+[stem]
+++++
+N = (M_(3 xx 3)^(-1))^T
+++++
+
+非均匀缩放时直接乘模型矩阵会让法线不再垂直于表面, 光照方向出错. 模型只含旋转与均匀缩放时, 可以用模型矩阵变换法线后再归一化; 不确定时统一使用法线矩阵. 法线矩阵通常在 CPU 端计算, 也可以在着色器中用传进来的逆矩阵计算.
+
+完整的 GLSL ES 3.00 顶点着色器:
+
+[source,glsl]
+----
+#version 300 es
+precision highp float;                      // <1>
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUv;
+
+uniform mat4 uViewProj;                     // <2>
+uniform mat4 uModel;
+uniform mat3 uNormalMatrix;                 // <3>
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vUv;
+
+void main() {
+    vec4 world = uModel * vec4(aPos, 1.0);
+    gl_Position = uViewProj * world;        // <4>
+    vWorldPos = world.xyz;
+    vNormal = uNormalMatrix * aNormal;
+    vUv = aUv;
+}
+----
+<1> 顶点着色器默认浮点精度为 `highp`, 显式声明便于与片元着色器保持一致.
+<2> `uViewProj` 已在 CPU 端合并为 `P * V`, 避免每个顶点重复计算.
+<3> 法线矩阵是模型矩阵左上 3x3 的逆转置, 与平移无关.
+<4> 输出齐次裁剪坐标, 裁剪与透视除法由硬件完成.
+
+[[vs-output]]
+=== 输出语义: 裁剪, 透视除法与插值
+
+`gl_Position` 的四维坐标进入图元装配后按视锥体裁剪:
+
+[options="header",cols="2,3,5"]
+|===
+|API 系列 |裁剪空间 z 范围 |说明
+
+|OpenGL, WebGL
+|stem:[-w <= z <= w]
+|NDC z 范围为 stem:[-1, 1], 投影矩阵按该范围生成
+
+|Vulkan, Direct3D, Metal, WebGPU
+|stem:[0 <= z <= w]
+|NDC z 范围为 stem:[0, 1], 投影矩阵需匹配
+
+|===
+
+`x` 与 `y` 的裁剪范围都是 stem:[-w <= x, y <= w]. 视口外的三角形被裁剪后会产生新顶点, 新顶点的属性由裁剪面与边交点插值得到. 透视除法由硬件在裁剪之后完成, 得到的 NDC 坐标再经视口变换映射到像素坐标.
+
+输出变量的插值规则由 `out` 限定符决定:
+
+* 默认 `smooth` 做透视正确插值, 适合位置, 法线, UV.
+* `flat` 不插值, 取图元激发顶点的值; 整型输出必须使用 `flat`.
+* `noperspective` 做屏幕空间线性插值, 多用于 UI 与精灵.
+* 输出变量越少, 光栅化与片元阶段的带宽开销越低, 法线等属性可压缩传递.
+
+绘制点图元时还需要写入 `gl_PointSize`, 单位为像素:
+
+[source,glsl]
+----
+gl_PointSize = 8.0;
+----
+
+点大小的支持程度因 API 而异: OpenGL 需启用 `GL_PROGRAM_POINT_SIZE`, Vulkan 需开启 `largePoints` 特性; Metal 使用 `+[[point_size]]+`; Direct3D 12 与 WGSL 不支持可编程点大小, 点图元恒为单个像素, 点精灵需要改用四边形绘制.
+
+没有顶点缓冲时可以用 `gl_VertexID` 生成几何, 例如全屏三角形:
+
+[source,glsl]
+----
+#version 300 es
+void main() {
+    const vec2 verts[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    gl_Position = vec4(verts[gl_VertexID], 0.0, 1.0);
+}
+----
+
+三个顶点覆盖整个屏幕, 比两个三角形少一条对角接缝, 也省去顶点缓冲与属性上传, 是后处理与全屏特效的常用写法.
+
+[[vs-builtin]]
+=== 内置变量与调用次数
+
+GLSL ES 3.00 中与顶点着色器相关的内置变量:
+
+[options="header",cols="2,2,4"]
+|===
+|内置变量 |方向与类型 |含义
+
+|`gl_VertexID`
+|输入 `int`
+|当前顶点编号: 非索引绘制为顺序号, 索引绘制为索引值
+
+|`gl_InstanceID`
+|输入 `int`
+|当前实例编号, 从 0 开始
+
+|`gl_Position`
+|输出 `vec4`
+|裁剪空间位置, 必须写入
+
+|`gl_PointSize`
+|输出 `float`
+|点的像素大小, 仅点图元生效
+
+|`gl_ClipDistance[]`
+|输出 `float[]`
+|自定义裁剪面距离, 负值表示裁掉; WebGL 2 不可用
+
+|===
+
+调用次数由绘制参数决定:
+
+[stem]
+++++
+"调用次数" = "顶点数" times "实例数"
+++++
+
+未实例化时每个顶点调用一次; 实例化时同一顶点在每个实例中分别执行. 索引缓冲配合后变换顶点缓存, 可让重复索引只着色一次; 不同实例的同名顶点不能复用, 因为实例属性不同.
+
+顶点着色器内没有导数 (`dFdx`/`dFdy`), 不能调用 `discard`; 纹理采样没有隐式 LOD, WGSL 与 HLSL 会直接拒绝隐式采样, 应显式使用 `textureLod` 或 `textureSampleLevel` 指定层级.
+
+不能读取相邻顶点的原因: 每个调用独立持有寄存器, 图形 API 没有暴露顶点之间的邻接关系. 需要沿模型表面传播数据的算法 (如法线平滑, 网格细分) 只能在预处理阶段或计算着色器中完成.
+
+[[vs-instancing]]
+=== 实例化与数据步进
+
+实例化 (Instancing) 用一次绘制命令渲染同一网格的多个实例, 每个实例的差异数据通过逐实例属性或索引缓冲区提供. 它把 CPU 端的多次绘制调用合并为一次, 但顶点着色器的调用次数仍等于顶点数乘以实例数, GPU 端开销不会因此减少.
+
+逐实例属性与逐顶点属性的区别在步进模式:
+
+[options="header",cols="2,3,3,4"]
+|===
+|API |逐顶点步进 |逐实例步进 |说明
+
+|OpenGL, WebGL 2
+|默认 (`divisor = 0`)
+|`glVertexAttribDivisor(loc, 1)`
+|`divisor` 为 0 时逐顶点
+
+|Vulkan
+|`VK_VERTEX_INPUT_RATE_VERTEX`
+|`VK_VERTEX_INPUT_RATE_INSTANCE`
+|由顶点绑定描述指定
+
+|WebGPU
+|`stepMode: "vertex"`
+|`stepMode: "instance"`
+|默认 `"vertex"`
+
+|Metal
+|`MTLVertexStepFunctionPerVertex`
+|`MTLVertexStepFunctionPerInstance`
+|由顶点描述指定
+
+|Direct3D 12
+|输入布局
+|无逐实例步进
+|用 `SV_InstanceID` 索引常量或结构化缓冲
+
+|===
+
+一个带实例偏移与缩放的顶点着色器:
+
+[source,glsl]
+----
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec4 aOffsetScale;   // xyz 为偏移, w 为缩放, 步进模式为逐实例
+
+uniform mat4 uViewProj;
+
+void main() {
+    vec3 worldPos = aPos * aOffsetScale.w + aOffsetScale.xyz;
+    gl_Position = uViewProj * vec4(worldPos, 1.0);
+}
+----
+
+[source,javascript]
+----
+gl.vertexAttribDivisor(1, 1);                // <1>
+gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, count);
+----
+<1> 实例属性每实例推进一次; 漏设 divisor 时所有实例都会读到第一个实例的数据.
+
+实例数据较多时, 常见做法是写入缓冲并在着色器中按 `gl_InstanceID` 索引: Vulkan, Direct3D 12 与 WebGPU 可用存储缓冲直接读取; WebGL 2 没有存储缓冲, 可用纹理配合 `texelFetch` 读取实例矩阵, 或用少量 vec4 实例属性承载变换.
+
+[[vs-applications]]
+=== 典型应用
+
+==== 顶点动画
+
+用时间 uniform 在顶点着色器中直接位移, 不需要每帧在 CPU 端重算顶点:
+
+[source,glsl]
+----
+#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;
+uniform mat4 uViewProj;
+uniform float uTime;
+
+float wave(vec2 p, float t) {
+    return sin(p.x * 2.0 + t) * 0.2 + cos(p.y * 2.0 + t * 1.3) * 0.2;
+}
+
+void main() {
+    vec3 p = aPos;
+    p.y += wave(p.xz, uTime);
+    gl_Position = uViewProj * vec4(p, 1.0);
+}
+----
+
+顶点动画的代价: CPU 端不知道顶点的新位置, 包围盒与剔除结果可能失效, 需要放宽或重算包围盒; 法线也不会自动更新, 可以在片元着色器中用位置导数重建法线, 或在顶点着色器中解析求导.
+
+==== 骨骼蒙皮
+
+每个顶点记录若干骨骼索引与权重, 顶点着色器把骨骼矩阵混合成蒙皮矩阵, 再变换位置与法线:
+
+[source,glsl]
+----
+#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aWeights;         // <1>
+layout(location = 3) in uvec4 aJoints;         // <2>
+
+uniform mat4 uViewProj;
+uniform mat4 uModel;
+uniform mat4 uBones[64];                       // <3>
+
+out vec3 vNormal;
+
+void main() {
+    mat4 skin = uBones[aJoints.x] * aWeights.x
+              + uBones[aJoints.y] * aWeights.y
+              + uBones[aJoints.z] * aWeights.z
+              + uBones[aJoints.w] * aWeights.w;
+    gl_Position = uViewProj * uModel * skin * vec4(aPos, 1.0);
+    vNormal = mat3(uModel * skin) * aNormal;
+}
+----
+<1> 权重应归一化, 四个分量之和为 1; 未使用的骨骼索引指向单位矩阵.
+<2> `uvec4` 是整数属性, 需要用整数读取路径 (`vertexAttribIPointer`).
+<3> 骨骼矩阵通常放入 UBO, 纹理或存储缓冲; 矩阵数组过大时注意 uniform 上限.
+
+线性混合蒙皮 (Linear Blend Skinning) 在关节大角度旋转时会出现体积收缩, 可用对偶四元数蒙皮改善; 模型矩阵包含非均匀缩放时, 法线仍需使用法线矩阵. 计算资源允许时, 也可以在计算着色器中预计算蒙皮结果.
+
+==== 公告板与粒子
+
+粒子系统通常把所有粒子放入一个顶点缓冲, 每个粒子用一个四边形表示, 顶点着色器在观察空间展开四边形, 使其始终朝向相机:
+
+[source,glsl]
+----
+#version 300 es
+layout(location = 0) in vec3 aCenter;
+layout(location = 1) in vec2 aCorner;          // 四个角, 取值为 -0.5 或 0.5
+layout(location = 2) in float aSize;
+
+uniform mat4 uView;
+uniform mat4 uProj;
+
+void main() {
+    vec4 viewPos = uView * vec4(aCenter, 1.0); // <1>
+    viewPos.xy += aCorner * aSize;             // <2>
+    gl_Position = uProj * viewPos;
+}
+----
+<1> 先把粒子中心变换到观察空间.
+<2> 在观察空间按屏幕方向展开四边形, 自动朝向相机, 无需提取视图矩阵的基向量.
+
+==== 高度图位移与 GPU 驱动渲染
+
+* **高度图位移:** 在顶点着色器中按 UV 采样高度图并加到位置上, 适合地形与低模起伏. 顶点纹理采样延迟高且没有导数, 应使用 `textureLod` 显式指定层级; 网格过密时收益会下降.
+* **GPU 驱动渲染:** 计算着色器剔除后把可见实例列表写入存储缓冲, 顶点着色器用 `gl_InstanceID` 读取实例数据; 配合间接绘制可由 GPU 决定绘制数量, 顶点着色器本身不参与剔除决策.
+* **变换反馈:** OpenGL, WebGL 2 与 Vulkan 可把顶点着色器输出写回缓冲区, 用于粒子更新或 GPU 蒙皮; Direct3D 12, Metal 与 WebGPU 没有等价机制, 改用计算着色器.
+
+[[vs-performance]]
+=== 性能与常见问题
+
+**性能要点:**
+
+* **减少顶点处理量:** 使用 LOD, 索引缓冲与网格简化; 视锥外的顶点同样会执行顶点着色器 (剔除发生在提交之前), 提交前应先做 CPU 或 GPU 剔除.
+* **提高顶点缓存命中率:** 让相邻三角形尽量共享顶点, 必要时用网格优化算法重排索引; 避免同一位置存在重复顶点.
+* **压缩属性带宽:** 位置与法线可用半精度或 10+10+10+2 位打包, UV 可压缩; 只上传顶点着色器真正需要的属性.
+* **控制插值变量数量:** 只输出片元真正需要的变量, 法线可压缩为两个分量在片元中重建; 移动端的插值带宽尤其宝贵.
+* **减少分支发散:** 同一 warp 内走向不同路径时各路径串行执行; 简单条件用 `mix`, `step`, `clamp` 替代.
+* **慎用顶点纹理采样:** 采样延迟高且占用纹理单元; 能用顶点属性或 uniform 提供的常量不要放进纹理.
+* **精度选择:** 位置与深度使用 `highp`; 移动端用 `mediump` 表示大坐标会抖动, 透视除法前精度不足还会导致裁剪错误.
+* **CPU 端矩阵合并:** 合并视图与投影矩阵, 或在模型矩阵不变时提前相乘, 减少 uniform 更新与逐顶点乘法.
+
+常见现象与排查方向:
+
+[options="header",cols="3,6"]
+|===
+|现象 |原因与处理
+
+|模型完全不可见
+|`gl_Position` 未写或写入非法值; 矩阵乘法顺序错误; 投影矩阵与 API 的裁剪空间 z 范围不匹配; 顶点绕序与面剔除设置相反; 属性未启用或 location 未对应
+
+|模型被拉伸或顶点错位
+|步长或偏移错误; 多属性共用缓冲区时偏移没有累加; 索引类型或索引越界; 矩阵行列主序弄反
+
+|模型在相机前方消失
+|顶点位于相机后方, 齐次 `w <= 0`; 投影矩阵的 near/far 与深度范围设置错误; 视锥体裁剪范围不匹配
+
+|顶点动画抖动或闪动
+|移动端 `mediump` 精度不足; 世界坐标数值过大导致浮点精度下降, 可改用相机相对坐标
+
+|骨骼动画顶点穿插或塌陷
+|权重未归一化; 未使用的骨骼索引未指向单位矩阵; 蒙皮矩阵与模型矩阵的顺序错误
+
+|所有实例位置相同
+|逐实例属性未设置步进模式 (`divisor` 或 `stepMode`); 实例缓冲步长按逐顶点计算
+
+|法线光照变暗或方向错误
+|非均匀缩放未使用法线矩阵; 法线未归一化; 插值后法线长度缩短
+
+|点精灵大小无效
+|Direct3D 12 与 WGSL 不支持可编程点大小; OpenGL 未启用 `GL_PROGRAM_POINT_SIZE`; Vulkan 未开启 `largePoints`
+
+|UBO 数据错位
+|std140 下 `mat3` 每列按 16 字节对齐, 实际占 48 字节; 结构体成员偏移需按规范核对
+
+|===
+
+[[vs-portability]]
+=== 跨 API 对照
+
+[options="header",cols="2,2,2,2,3"]
+|===
+|维度 |OpenGL / WebGL 2 |Vulkan |Direct3D 12 |Metal / WebGPU
+
+|语言与入口
+|GLSL / GLSL ES, `main`
+|GLSL 编译为 SPIR-V, `main`
+|HLSL, `VSMain`
+|MSL `vertex`, WGSL `@vertex`
+
+|顶点输入
+|`layout(location = n) in`
+|`location` 与顶点输入状态
+|输入布局与语义
+|MSL `+[[stage_in]]+`; WGSL `@location(n)`
+
+|位置输出
+|`gl_Position`
+|`gl_Position`
+|`SV_Position`
+|MSL `+[[position]]+`; WGSL `@builtin(position)`
+
+|顶点 ID
+|`gl_VertexID`
+|`gl_VertexIndex`
+|`SV_VertexID`
+|MSL `+[[vertex_id]]+`; WGSL `@builtin(vertex_index)`
+
+|实例 ID
+|`gl_InstanceID`
+|`gl_InstanceIndex`
+|`SV_InstanceID`
+|MSL `+[[instance_id]]+`; WGSL `@builtin(instance_index)`
+
+|裁剪空间 z
+|stem:[-1, 1]
+|stem:[0, 1]
+|stem:[0, 1]
+|stem:[0, 1]
+
+|NDC y 轴
+|向上
+|向下, 可用负高度视口翻转
+|向上
+|向上
+
+|点大小
+|`gl_PointSize`
+|`PointSize`
+|不支持
+|MSL `+[[point_size]]+`; WGSL 不支持
+
+|实例步进
+|`glVertexAttribDivisor`
+|`VK_VERTEX_INPUT_RATE_INSTANCE`
+|无输入布局步进, 用 `SV_InstanceID` 索引
+|MSL `.perInstance`; WGSL `stepMode: "instance"`
+
+|===
+
+WGSL 版本的顶点着色器:
+
+[source,wgsl]
+----
+struct Scene {
+  viewProj: mat4x4f,
+  model: mat4x4f,
+};
+
+@group(0) @binding(0) var<uniform> scene: Scene;
+
+struct VSOut {
+  @builtin(position) position: vec4f,
+  @location(0) worldPos: vec3f,
+  @location(1) normal: vec3f,
+  @location(2) uv: vec2f,
+};
+
+@vertex
+fn vsMain(
+  @location(0) pos: vec3f,
+  @location(1) normal: vec3f,
+  @location(2) uv: vec2f,
+) -> VSOut {
+  var out: VSOut;
+  let world = scene.model * vec4f(pos, 1.0);
+  out.position = scene.viewProj * world;
+  out.worldPos = world.xyz;
+  out.normal = normal;
+  out.uv = uv;
+  return out;
+}
+----
+
+示例省略了法线变换, 实际使用非均匀缩放时仍应传入法线矩阵或逆矩阵. 跨 API 移植顶点代码时优先核对三处: 裁剪空间 z 范围与投影矩阵, NDC 与纹理坐标的 y 方向, 以及属性位置与资源绑定. 修正应集中在投影矩阵生成与数据上传, 不要在着色器中逐顶点补偿.
+
+[[vs-summary]]
+=== 总结
+
+* 顶点着色器逐顶点 (实例化时逐实例) 执行, 输入顶点属性, 输出裁剪空间坐标与插值变量; 不能读取相邻顶点或改变图元拓扑.
+* 顶点数据由缓冲区, 属性描述与步进模式共同定义; 交错布局, 压缩格式与索引缓存决定顶点带宽与调用数.
+* 坐标变换遵循 stem:[P * V * M], 法线使用模型矩阵的逆转置; 投影矩阵必须匹配目标 API 的裁剪空间 z 范围.
+* 所有路径都要写 `gl_Position`; 裁剪在透视除法之前完成, 输出变量的数量与限定符直接影响光栅化开销.
+* 内置变量 `gl_VertexID` 与 `gl_InstanceID` 支撑无缓冲全屏绘制, 实例化与 GPU 驱动渲染; 点大小在不同 API 间差异较大.
+* 顶点动画, 蒙皮, 公告板与高度图位移适合放在顶点着色器, 但要注意包围盒失效, 法线同步与移动端精度.
+* 排查顶点问题先看位置输出, 矩阵顺序, 属性布局与精度, 再看裁剪范围与绕序.

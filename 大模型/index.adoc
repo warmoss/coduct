@@ -2,6 +2,12 @@
 
 include::大模型原理讲解.adoc[]
 
+include::大模型图片识别原理讲解.adoc[]
+
+include::大模型图片生成原理讲解.adoc[]
+
+include::大模型OCR原理讲解.adoc[]
+
 include::大模型记忆原理讲解.adoc[]
 
 include::大模型工作流原理讲解.adoc[]
@@ -21,5 +27,9 @@ include::大模型如何做到调用MCP的.adoc[]
 include::stainless原理讲解.adoc[]
 
 include::大模型反向传导原理讲解.adoc[]
+
+include::TensorFlow讲解.adoc[]
+
+include::Google TPU讲解.adoc[]
 
 include::智能体/index.adoc[]

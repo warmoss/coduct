@@ -51,3 +51,5 @@ include::区块链原理讲解.adoc[]
 include::kafka原理讲解.adoc[]
 
 include::midi讲解.adoc[]
+
+include::clang讲解.adoc[]

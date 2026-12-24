@@ -1,0 +1,7 @@
+= Rust
+
+include::thiserror讲解.adoc[]
+include::fraction讲解.adoc[]
+include::derive讲解.adoc[]
+include::bpaf讲解.adoc[]
+include::设计比Rust更好的语言.adoc[]

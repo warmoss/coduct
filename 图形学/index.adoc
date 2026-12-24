@@ -3,3 +3,7 @@
 include::vulkan讲解.adoc[]
 
 include::godot讲解.adoc[]
+
+include::着色器原理讲解.adoc[]
+
+include::顶点着色器原理讲解.adoc[]

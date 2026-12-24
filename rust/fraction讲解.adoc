@@ -1,0 +1,592 @@
+[[fraction-principles]]
+== fraction讲解
+
+Rust 的 `f32` 与 `f64` 遵循 IEEE 754 二进制浮点标准, 只能精确表示分母为 2 的幂的数值. 像 `0.1` 这样的十进制小数在二进制中是无限循环小数, 存入浮点数时必然发生舍入; 金额累计, 利率折算, 库存换算等场景一旦依赖这种近似, 结果会随运算顺序和次数漂移. **fraction** 为这类问题提供了另一条路径: 用整数对表示有理数, 用有理数加精度表示十进制数, 运算全程无损, 同时保留接近浮点数的接口, 可作为 `f32`/`f64` 的替代品. 本文基于最新稳定版 **0.17.1**, 讲解其类型体系, 精度模型, 构造与格式化方式, 以及工程中的选用策略.
+
+=== 是什么与为什么
+
+==== 是什么
+
+fraction:: 一个提供精确有理数与十进制数的 Rust crate; 所有数值以整数运算实现, 支持无穷大, NaN, 哈希与多种存储整数类型.
+
+GenericFraction<T>:: 通用分数类型, 形如 `Rational(Sign, Ratio<T>)`, `Infinity(Sign)` 或 `NaN` 的枚举; `T` 决定分子分母的整数类型, 进而决定容量与分配策略.
+
+GenericDecimal<T, P>:: 基于 `GenericFraction` 的十进制表示层; `T` 是底层整数类型, `P` 是小数位数精度类型. 计算仍然精确, 精度只影响显示, 比较与哈希.
+
+归一化:: 把分数约分为最简形式, 即分子分母同时除以最大公约数, 使比例相同的有理数拥有唯一的规范表示.
+
+==== 为什么需要精确数
+
+浮点数的误差不是偶发问题, 而是二进制表示方式的必然结果. 下面两行代码在 Rust 中会得到意外结果:
+
+[source,rust]
+----
+let sum = 0.1_f64 + 0.2_f64;
+assert_ne!(sum, 0.3_f64);          // 实际值为 0.30000000000000004
+----
+
+用 fraction 处理同一个计算:
+
+[source,rust]
+----
+use std::str::FromStr;
+use fraction::Fraction;
+
+let a = Fraction::from_str("0.1").unwrap();
+let b = Fraction::from_str("0.2").unwrap();
+let c = Fraction::from_str("0.3").unwrap();
+
+let sum = a + b;
+println!("{}", sum);                // 输出 3/10
+assert_eq!(sum, c);
+----
+
+`0.1` 被精确解析为 `1/10`, `0.2` 为 `1/5`, 相加得到 `3/10`, 与 `0.3` 完全相等. 这类精确性带来三个直接好处:
+
+* **结果可预测:** 运算顺序, 累计次数不再影响最终值, 比较可以直接使用 `==`
+* **可哈希:** 相等即哈希相同, 可以安全地作为 `HashMap` 的键或放入 `HashSet`
+* **可表达精确比例:** `1/3` 保留完整分子分母, 不会像定点小数那样在构造时就被截断
+
+与浮点数相比, 代价是整数运算与最大公约数计算更慢, 且固定宽度类型有溢出风险, 需要根据数据规模选择合适的存储类型.
+
+==== 与其他精确数库的分工
+
+Rust 生态中有多个精确数方案, 侧重点不同:
+
+[cols="2,3,3,3"]
+|===
+| 维度 | fraction | num::rational::Ratio | rust_decimal
+
+| 表示方式
+| 有理数 + 十进制表示层
+| 纯有理数
+| 96 位定点十进制
+
+| `1/3`
+| 精确表示
+| 精确表示
+| 构造时即截断为有限小数
+
+| 特殊值
+| 支持 Infinity 与 NaN
+| 不支持
+| 不支持
+
+| 精度控制
+| 显示与比较时按 Decimal 精度处理
+| 无
+| 固定约 28 位有效数字
+
+| 典型场景
+| 需要精确有理数, 特殊值与浮点兼容接口
+| 只需要分数运算
+| 金额等十进制计算, 追求性能
+|===
+
+如果只需要分数加减乘除, `num::rational::Ratio` 更轻量; 如果业务数据天然是十进制且位数有限, `rust_decimal` 性能更好; 如果需要处理 `1/3` 这类无限小数, 又要保留无穷大, NaN 等浮点语义, fraction 更合适.
+
+=== 类型体系
+
+==== GenericFraction
+
+核心枚举定义如下:
+
+[source,rust]
+----
+pub enum GenericFraction<T>
+where
+    T: Clone + Integer,
+{
+    Rational(Sign, Ratio<T>),
+    Infinity(Sign),
+    NaN,
+}
+----
+
+设计上有三个要点:
+
+* **符号独立存储:** `Sign` 与 `Ratio<T>` 分开保存, 因此 `Ratio` 中始终是非负数; 底层 `Ratio` 来自 `num` crate 并在此重导出
+* **推荐无符号整数:** 符号已经独立, 底层类型再用有符号整数只会浪费一半容量, 因此官方推荐 `u64`, `u32` 等无符号类型; 有符号类型也可用, 但容量受限
+* **运算即归一化:** 加减乘除后自动约分, 相等性比较基于最简形式, 不需要调用方额外处理
+
+==== GenericDecimal
+
+`GenericDecimal<T, P>` 是 `GenericFraction` 之上的表示层, 内部仍用分数保存精确值, 额外记录小数位数精度. 理解精度模型是使用 fraction 的关键:
+
+* **计算不使用精度:** 加减乘除始终按底层分数精确计算, 不会中途截断
+* **结果继承精度:** 两个小数运算后, 结果的精度取操作数中较之大者 (例如 5 位与 8 位参与运算, 结果为 8 位)
+* **比较与哈希使用精度:** 比较前按各自精度截断并对齐, 再判断是否相等; 哈希同样受精度影响
+* **格式化使用精度:** 默认输出的小数位数由存储的精度决定
+
+==== 预定义类型别名
+
+`fraction::prelude` 为本 crate 重导出了一组常用别名:
+
+[cols="2,4,4"]
+|===
+| 别名 | 底层类型 | 特性
+
+| `Fraction`
+| `GenericFraction<u64>`
+| 栈上存储, 约 19 位十进制容量; 结果超出 `u64` 时 panic
+
+| `BigFraction`
+| `GenericFraction<BigUint>`
+| 堆上大整数, 容量无上限; 每次运算都会分配内存
+
+| `DynaFraction<T>`
+| `GenericFraction<DynaInt<T, BigUint>>`
+| 默认在栈上以 `T` 计算, 溢出时自动升级到堆上 `BigUint`
+
+| `Decimal`
+| `GenericDecimal<u64, u8>`
+| 栈上十进制表示, 整数部分加小数部分约 19 位
+
+| `BigDecimal`
+| `GenericDecimal<BigUint, usize>`
+| 堆上大整数, 精度类型为 `usize`
+
+| `DynaDecimal<T, P>`
+| `GenericDecimal<DynaInt<T, BigUint>, P>`
+| 动态存储的十进制类型
+|===
+
+如果预定义别名都不合适, 可以直接组合 `GenericFraction<T>` 与 `GenericDecimal<T, P>`, 例如用 `GenericFraction<u128>` 换取更大的栈上容量.
+
+==== Cargo 特性
+
+fraction 通过特性开关裁剪功能, 默认开启 `with-bigint`, `with-decimal` 与 `with-dynaint`:
+
+[cols="3,2,6"]
+|===
+| 特性 | 默认 | 作用
+
+| `with-bigint`
+| 是
+| 集成 `num::BigInt` 与 `BigUint`, 提供 `BigFraction` 等类型
+
+| `with-decimal`
+| 是
+| 启用 `GenericDecimal` 与 `Decimal` 系列类型
+
+| `with-dynaint`
+| 是
+| 启用 `DynaInt` 动态整数, 提供 `DynaFraction` 与 `DynaDecimal`
+
+| `with-approx`
+| 否
+| 增加平方根等近似计算, 依赖 `with-bigint`
+
+| `with-unicode`
+| 否
+| Unicode 分数格式化与解析, 如 `½`, `1¹/₂`, `1⁄2`
+
+| `with-serde-support`
+| 否
+| 为分数与小数实现 `Serialize` 与 `Deserialize`
+
+| `with-postgres-support`
+| 否
+| 与 `postgres` crate 集成, 映射 PostgreSQL 数值类型
+
+| `with-juniper-support`
+| 否
+| 与 GraphQL 框架 `juniper` 集成
+|===
+
+只使用 `Fraction` 时可以关闭默认特性, 减少对 `num-bigint` 的依赖:
+
+[source,toml]
+----
+[dependencies]
+fraction = { version = "0.17.1", default-features = false }
+----
+
+=== 快速上手
+
+在 `Cargo.toml` 中引入 fraction:
+
+[source,toml]
+----
+[dependencies]
+fraction = "0.17.1"
+----
+
+一个完整的金额计算示例:
+
+[source,rust]
+----
+use std::str::FromStr;
+use fraction::{Fraction, One, Zero};
+
+fn main() {
+    let price = Fraction::from_str("19.99").unwrap();   // <1>
+    let count = Fraction::from(3);
+    let total = price * count;
+
+    assert_eq!(total, Fraction::from_str("59.97").unwrap());
+
+    let discount = total * Fraction::from_str("0.15").unwrap();
+    let payable = total - discount;
+    assert_eq!(payable, Fraction::from_str("50.9745").unwrap());
+
+    assert_eq!(Fraction::zero() * price, Fraction::zero());
+    assert_eq!(Fraction::one() * price, price);
+}
+----
+<1> 用 `from_str` 解析十进制字面量, 得到精确的 `1999/100`
+
+`One` 与 `Zero` 是 `num` crate 的 trait, 由 fraction 重导出, 提供 `one()` 与 `zero()` 两个构造方法. 这里所有中间结果都保持精确, 不依赖任何舍入规则.
+
+=== 构造与取值
+
+==== 构造方法
+
+`GenericFraction` 提供多个构造函数, 按开销与检查程度区分:
+
+[cols="3,6,3"]
+|===
+| 方法 | 说明 | 是否检查归一化
+
+| `new(num, den)`
+| 最常用; 自动约分, 分母为 0 时按 `0/0` 产生 NaN, 其余产生正负无穷
+| 是
+
+| `new_neg(num, den)`
+| 构造负数, 等价于取负后的 `new`
+| 是
+
+| `new_generic(sign, num, den)`
+| 分子分母可用不同整数类型, 返回 `Option`, 类型转换失败时为 `None`
+| 是
+
+| `new_raw(num, den)`
+| 直接保存给定分子分母, 不约分, 不检查分母, 性能最高
+| 否
+
+| `From` / `FromStr`
+| 从整数, 浮点或字符串构造
+| 是
+|===
+
+常用构造方式示例:
+
+[source,rust]
+----
+use std::str::FromStr;
+use fraction::{Fraction, Sign};
+
+let a = Fraction::new(1u8, 2u8);                            // 1/2
+let b = Fraction::new_neg(1u8, 2u8);                        // -1/2
+let c = Fraction::new_generic(Sign::Plus, 1i32, 2u8).unwrap();
+let d = Fraction::from_str("1/2").unwrap();
+let e = Fraction::from(0.5_f64);                            // 1/2
+let f = Fraction::from_str("0.5").unwrap();                 // 1/2
+
+assert_eq!(a, c);
+assert_eq!(a, d);
+assert_eq!(a, e);
+assert_eq!(a, f);
+assert_eq!(a + b, Fraction::new(0u8, 1u8));
+----
+
+`new_raw` 只应在分子分母已经互质且非零时使用, 否则后续比较与运算会得到不符合直觉的结果:
+
+[source,rust]
+----
+use fraction::Fraction;
+
+let raw = Fraction::new_raw(2u64, 4u64);                    // 未约分
+let normal = Fraction::new(2u8, 4u8);                       // 1/2
+println!("{}", raw);                                        // 2/4
+println!("{}", normal);                                     // 1/2
+----
+
+==== 访问分子, 分母与符号
+
+值可能处于非 `Rational` 状态, 因此访问器返回 `Option`:
+
+[source,rust]
+----
+use fraction::{Fraction, Sign};
+
+let f = Fraction::new(6u8, 8u8);                            // 归一化为 3/4
+assert_eq!(f.numer(), Some(&3u64));
+assert_eq!(f.denom(), Some(&4u64));
+assert_eq!(f.sign(), Some(Sign::Plus));
+
+let n = Fraction::nan();
+assert_eq!(n.numer(), None);
+assert_eq!(n.sign(), None);
+----
+
+符号相关方法还有 `is_sign_positive`, `is_sign_negative`; 特殊值方法包括 `infinity()`, `neg_infinity()`, `nan()`, `neg_zero()`, 以及判断方法 `is_nan()`, `is_infinite()`, `is_finite()`, `is_normal()`, `classify()`.
+
+与浮点数相似的辅助方法也一并提供:
+
+[source,rust]
+----
+use fraction::Fraction;
+
+let f = Fraction::new(7u8, 5u8);                            // 1.4
+assert_eq!(f.floor(), Fraction::new(1u8, 1u8));
+assert_eq!(f.ceil(), Fraction::new(2u8, 1u8));
+assert_eq!(f.trunc(), Fraction::new(1u8, 1u8));
+assert_eq!(f.fract(), Fraction::new(2u8, 5u8));
+assert_eq!(f.recip(), Fraction::new(5u8, 7u8));
+assert_eq!(Fraction::new_neg(3u8, 4u8).abs(), Fraction::new(3u8, 4u8));
+----
+
+=== 运算与溢出
+
+==== 归一化的代价
+
+每次加减乘除都会对结果约分, 这是分数保持规范表示的前提. 以加法为例:
+
+[stem]
+++++
+a/b + c/d = (a d + c b) / (b d)
+++++
+
+随后用 stem:[g = gcd(n, d)] 约分. 运算时中间结果的分子分母可能远大于最终值, 因此固定宽度类型的实际可用范围远小于 `u64::MAX` 字面值.
+
+==== 固定宽度类型的溢出
+
+`Fraction` 基于 `u64`, 运算结果超出范围时线程会 panic. 官方文档对这一点有明确提示: 溢出会导致运行期崩溃, 而不是静默回绕. 工程中有三种应对方式:
+
+* **预估数据范围:** 确认业务值域后选择足够宽的 `T`, 例如 `GenericFraction<u128>`
+* **使用 `BigFraction`:** 以堆分配换取无上限容量, 适合结果规模不确定但调用次数不高的场景
+* **使用 `DynaFraction`:** 常规运算留在栈上, 只有溢出时才分配堆内存, 兼顾性能与安全
+
+`DynaFraction` 的升级与回落过程是自动的:
+
+[source,rust]
+----
+use fraction::{BigUint, DynaFraction};
+
+type D = DynaFraction<u32>;
+
+let mut value = D::from(u32::MAX);
+value += D::from(1u32);                 // 超出 u32, 自动升级为 BigUint
+
+assert_eq!(
+    value.numer().unwrap().clone().unpack().err().unwrap(),
+    BigUint::from(u32::MAX) + BigUint::from(1u8)
+);
+
+value -= D::from(1u32);                 // 结果回到 u32 范围, 自动回落
+assert_eq!(value, D::from(u32::MAX));
+----
+
+如果数据来自用户输入, `DynaFraction` 或 `BigFraction` 是更稳妥的选择; 如果性能敏感且范围可控, 固定宽度类型配合显式约束更合适.
+
+=== 十进制精度模型
+
+`Decimal` 面向以十进制展示和比较的场景. 它保存的是精确分数, 精度只参与表示, 不参与计算:
+
+[source,rust]
+----
+use std::str::FromStr;
+use fraction::Decimal;
+
+let a = Decimal::from_str("0.1").unwrap();
+let b = Decimal::from_str("0.2").unwrap();
+
+let sum = a + b;
+assert_eq!(sum, Decimal::from_str("0.3").unwrap());
+assert_eq!(format!("{}", sum), "0.3");                     // 精度取自较大的操作数
+----
+
+`set_precision` 用于显式指定小数位数, 之后显示与比较都按该精度处理:
+
+[source,rust]
+----
+use fraction::GenericDecimal;
+
+type D = GenericDecimal<u32, u8>;
+
+let first = D::from("0.004").set_precision(2);             // 按 2 位小数看待
+let second = D::from("0.006").set_precision(2);
+
+assert_eq!(first, D::from("0.00"));                         // 0.004 截断到 0.00
+assert_eq!(first + second, D::from("0.01"));               // 0.010, 显示为 0.01
+
+assert_ne!(D::from("0.01"), D::from("0.011"));              // 精度不同, 按各自精度比较
+assert_eq!(
+    D::from("0.01").set_precision(2),
+    D::from("0.011").set_precision(2)                       // 均截断为 0.01
+);
+----
+
+需要特别注意三点:
+
+* `set_precision(0)` 会丢弃全部小数位, 比较时只看整数部分
+* 精度不参与计算, `first + second` 仍然使用精确值 `0.004 + 0.006`
+* 精度参与哈希, 两个数值相等但精度不同的小数应避免混用作哈希键
+
+如果希望根据数值自动推算可表示的最长精度, 可以使用 `calc_precision(Some(max))`; 对 `1/3` 这类无限小数它会一直计算到 `P::MAX` 或上限, 大上限下耗时明显, 应谨慎设置.
+
+=== 格式化与解析
+
+==== 格式化为字符串
+
+`Fraction` 与 `Decimal` 共用一套格式化规则, 由是否指定精度决定输出形态:
+
+[source,rust]
+----
+use fraction::Fraction;
+
+let value = Fraction::from(0.7) / Fraction::from(0.4);      // 7/4
+
+assert_eq!(format!("{}", value), "7/4");                    // 默认输出分数
+assert_eq!(format!("{:.2}", value), "1.75");                // 指定精度输出小数
+assert_eq!(format!("{:#.3}", value), "1.750");              // # 保留末尾零
+----
+
+`Decimal` 默认按自身精度输出小数:
+
+[source,rust]
+----
+use fraction::Decimal;
+
+let result = Decimal::from(0.5) / Decimal::from(0.3);
+assert_eq!(format!("{}", result), "1.6");                   // 使用操作数精度
+assert_eq!(format!("{:.4}", result), "1.6666");             // 显式指定 4 位
+assert_eq!(format!("{}", result.set_precision(4)), "1.6666");
+----
+
+启用 `with-unicode` 特性后, 还可以输出 Unicode 分数形式:
+
+[source,rust]
+----
+use fraction::Fraction;
+
+let value = Fraction::from(0.7) / Fraction::from(0.4);
+let display = value.get_unicode_display();
+
+println!("{}", display);                                   // 7⁄4
+println!("{}", display.mixed());                           // 1⁤3⁄4, 使用不可见分隔符
+println!("{}", display.supsub());                          // ⁷/₄
+println!("{}", display.supsub().mixed());                  // 1³/₄
+----
+
+`mixed()` 输出带分数, 其中整数部分与分数之间使用不可见分隔符; `supsub()` 输出上下标形式, 不依赖特殊字体. 其他 Unicode 形式依赖字体支持, 终端或字体不兼容时可能显示错位.
+
+==== 从字符串解析
+
+`FromStr` 同时支持小数与分数写法:
+
+[source,rust]
+----
+use std::str::FromStr;
+use fraction::Fraction;
+
+assert_eq!(Fraction::from_str("0.5").unwrap(), Fraction::new(1u8, 2u8));
+assert_eq!(Fraction::from_str("1/2").unwrap(), Fraction::new(1u8, 2u8));
+assert_eq!(Fraction::from_str("-1/2").unwrap(), Fraction::new_neg(1u8, 2u8));
+assert_eq!(Fraction::from_str("1/0").unwrap(), Fraction::infinity());
+assert_eq!(Fraction::from_str("-1/0").unwrap(), Fraction::neg_infinity());
+assert_eq!(Fraction::from_str("0/0").unwrap(), Fraction::nan());
+----
+
+解析规则有两点需要注意:
+
+* 符号只能出现在整体最前面, `1/-2` 这类写法会被拒绝; 这也是符号与数值分离存储的直接结果
+* 分母为 0 不返回错误, 而是映射为无穷大或 NaN, 与浮点数语义保持一致
+
+`GenericFraction::from_str_radix` 支持 2 到 36 进制, 超出范围返回 `ParseError::UnsupportedBase`, 分母为 0 返回 `ParseError::ZeroDenominator`.
+
+开启 `with-unicode` 后, `from_unicode_str` 可以识别多种 Unicode 分数写法, 且对输入尽量宽容:
+
+[source,rust]
+----
+use fraction::Fraction;
+
+assert_eq!(Fraction::from_unicode_str("½"), Ok(Fraction::new(1u8, 2u8)));
+assert_eq!(Fraction::from_unicode_str("1⁄2"), Ok(Fraction::new(1u8, 2u8)));
+assert_eq!(Fraction::from_unicode_str("¹/₂"), Ok(Fraction::new(1u8, 2u8)));
+assert_eq!(Fraction::from_unicode_str("1¹/₂"), Ok(Fraction::new(3u8, 2u8)));
+----
+
+==== 字符串与浮点构造的区别
+
+`Fraction::from(0.1_f64)` 与 `Fraction::from_str("0.1")` 结果不同:
+
+* `from(0.1_f64)` 精确转换 IEEE 754 的二进制值, 得到的是一个极长的分数, 因为 `0.1` 的二进制表示本就不是精确的 `1/10`
+* `from_str("0.1")` 按十进制字面量解析, 得到精确的 `1/10`
+
+因此从外部输入或配置中构造精确数时, 应优先使用 `from_str`, 不要先解析成 `f64` 再转换.
+
+=== 类型转换与生态集成
+
+==== 基本类型转换
+
+分数与所有内置整数, 浮点类型之间都实现了 `From` 与 `TryInto`:
+
+[source,rust]
+----
+use fraction::{Fraction, One};
+use std::convert::TryInto;
+
+assert_eq!(Fraction::from(1i8), Fraction::one());
+assert_eq!(Fraction::from(1u32), Fraction::one());
+assert_eq!(Fraction::from(1.0_f32), Fraction::one());
+
+assert_eq!(Ok(1i8), Fraction::one().try_into());
+assert_eq!(Ok(1.0_f64), Fraction::one().try_into());
+----
+
+`TryInto` 返回 `Result<T, ()>`, 当值超出目标类型范围, 或者值处于 Infinity/NaN 等不可转换状态时返回 `Err`. 小数可以从分数构造, 例如 `Decimal::from_fraction`; 分数也可以在不同整数存储类型之间转换, 例如 `GenericFraction::from_fraction` 与 `into_fraction`.
+
+启用 `with-bigint` 后, `BigInt` 与 `BigUint` 同样支持上述转换. 启用 `with-serde-support` 后, 两者都会派生 `Serialize` 与 `Deserialize`, 可在配置文件和 API 载荷中直接传输精确数.
+
+==== 数据库与 GraphQL
+
+* **PostgreSQL:** 启用 `with-postgres-support` 后, 分数与小数可映射为 `NUMERIC` 列. 其二进制协议使用 `i16` 作为长度前缀, 底层整数类型至少选 `u16`; 更稳妥的做法是使用 `DynaFraction` 或 `DynaDecimal`. 无穷大使用 PostgreSQL 14+ 的 numeric 无穷标记, 低版本或固定精度列不接受无穷大
+* **GraphQL:** 启用 `with-juniper-support` 后, 可在 juniper 的输入输出中使用分数与小数, 文本格式要求有限值与无穷大带显式符号, 仅 `NaN` 不带符号
+
+==== 近似计算
+
+启用 `with-approx` 后可以使用平方根系列方法:
+
+[source,rust]
+----
+use fraction::Fraction;
+
+let two = Fraction::from(2);
+let root = two.sqrt(10);                                    // 以 10 位精度求 2 的平方根
+println!("{:.10}", root);
+----
+
+`sqrt` 相关方法返回有理数近似值, 结果类型为 `GenericFraction<BigUint>`. 参数控制的是返回值平方与 `self` 之间的接近程度, 而不是单纯的显示位数; 对负数求平方根返回 `NaN`, 对绝对值求根使用 `sqrt_abs` 系列.
+
+=== 工程实践
+
+* **按数据规模选类型:** 值域明确用 `Fraction`/`Decimal`; 输入不可控或累计规模大用 `DynaFraction`/`DynaDecimal`; 单次运算少, 数值极大用 `BigFraction`
+* **明确区分解析入口:** 外部输入一律走 `from_str`, 不要通过浮点中转; 只有浮点数据本身才是真值时 (例如传感器读数) 才使用 `From<f64>`
+* **用 Decimal 承担展示与比较:** 需要小数展示时优先使用 `Decimal`, 通过 `set_precision` 统一小数位, 避免同一业务字段在不同调用点出现不同精度
+* **为精度建立约定:** 在领域模型中固定精度值 (如价格保留 2 位, 汇率保留 6 位), 并在构造时统一调用 `set_precision`, 避免比较时因精度不同产生误判
+* **关注中间结果增长:** 连续乘除会让分子分母迅速膨胀, 必要时在业务边界转为小数显示, 批量数据场景优先考虑 `DynaFraction`
+* **必要时启用最小特性:** 只用 `Fraction` 时关闭默认特性, 去掉 `num-bigint` 依赖, 编译更快, 二进制更小
+
+=== 常见误区
+
+* **认为 `Fraction::from(0.1)` 等于 `1/10`:** 它转换的是浮点数的二进制精确值; 要得到 `1/10` 必须使用 `from_str("0.1")`
+* **把 `Fraction` 当作无限精度:** `Fraction` 底层是 `u64`, 中间结果超出范围会 panic, 需要大数时应换用 `DynaFraction` 或 `BigFraction`
+* **用 `new_raw` 构造未约分的值:** 后续运算与显示可能不符合预期, 只有确定已互质时才使用
+* **认为 `Decimal` 的精度会限制计算:** 计算始终精确, 精度只影响显示, 比较与哈希
+* **用不同精度的 `Decimal` 做哈希键:** 比较与哈希都受精度影响, 相等值可能因精度不同而落到不同桶
+* **对分母为 0 的字符串期待错误:** `from_str("1/0")` 返回正无穷, `from_str("0/0")` 返回 NaN, 不会返回 `Err`
+* **忽略 `with-postgres-support` 的存储宽度:** 底层类型小于 `u16` 时无法正确映射 PostgreSQL 协议, 应至少使用 `u16` 或动态类型
+
+=== 总结
+
+fraction 把有理数与十进制数做成了一套可替换浮点数的精确数值体系, 核心关系可以归纳为:
+
+* `GenericFraction<T>` 负责精确分数, 符号独立存储, 运算自动归一化
+* `GenericDecimal<T, P>` 在分数之上增加精度层, 精度只影响显示, 比较与哈希
+* `Fraction`/`Decimal` 适合范围可控的常规计算, `DynaFraction`/`DynaDecimal` 在溢出时自动升级, `BigFraction` 彻底放弃栈上容量
+* 外部输入用 `from_str` 解析十进制字面量, 避免浮点中转带来的精度污染
+* 需要无穷大, NaN, 哈希键或精确比例时 fraction 优势明显; 纯十进制定点金额计算且追求性能时, `rust_decimal` 可能更合适
+
+只要根据数据规模选对存储类型, 并统一精度约定, fraction 能在不引入复杂规则的前提下消除浮点计算中的不确定误差.
