@@ -1,1 +1,193 @@
+[[copilot-instructions-vs-agents-md]]
 == copilot-instructions.md和AGENTS.md对比
+
+`copilot-instructions.md` 和 `AGENTS.md` 都属于 **Agent Instructions**: 放在仓库中的一份 Markdown 文件, agent 在每次会话开始时自动读取并遵守其中的规则. 两者的用途高度重合, 却来自两条不同的路线——前者是 GitHub Copilot 的私有约定, 后者是跨工具的中立格式. 本文对比两者的定位、发现机制、格式能力和生态支持, 并给出选型与共存策略.
+
+参考: <<大模型/智能体/Agent Instructions讲解.adoc#, Agent Instructions讲解>>, <<大模型/智能体/AGENT.md写作指南.adoc#, AGENT.md写作指南>>
+
+=== 两者的定位
+
+`copilot-instructions.md`:: GitHub Copilot 的**仓库级自定义指令**文件, 标准位置为 `.github/copilot-instructions.md`, 对该仓库上的 Copilot 请求生效.
+`AGENTS.md`:: 一种**开放的 agent 指令格式**, 由 agentsmd 社区推动, 定位是"给 agent 写的 README". 官方统计已有超过 6 万个开源项目采用, 并被 Codex, Cursor, Gemini CLI, Jules, Windsurf, Zed 等数十种工具支持.
+
+GitHub 将 Copilot 的仓库级定制指令分为三类, 对比时容易混淆:
+
+* **仓库级指令:** `.github/copilot-instructions.md`, 对整个仓库生效
+* **路径级指令:** `.github/instructions/**/*.instructions.md`, 通过 `applyTo` 按文件路径匹配
+* **Agent 指令:** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, 由各 agent 工具自行发现
+
+`AGENTS.md` 与 `copilot-instructions.md` 同属仓库级指令, 区别在于前者是跨工具格式, 后者是 Copilot 专有格式.
+
+=== 核心差异对比
+
+[cols="2,5,5"]
+|===
+| 维度 | copilot-instructions.md | AGENTS.md
+
+| 标准归属
+| GitHub Copilot 官方约定, 平台专有
+| 开放格式, 不绑定任何厂商
+
+| 支持工具
+| Copilot 体系: GitHub.com Copilot Chat, Cloud agent, Code review, VS Code 等
+| Codex, Cursor, Gemini CLI, Jules, Windsurf, Zed, opencode, Aider, Copilot Cloud agent 等
+
+| 文件位置
+| 固定为 `.github/copilot-instructions.md`
+| 仓库内任意目录, 通常位于根目录
+
+| 作用范围
+| 全仓库, 单文件生效
+| 按目录树分层, 就近生效
+
+| 层级合并
+| 不涉及
+| 多个文件沿目录链合并, 越具体优先级越高
+
+| 路径级规则
+| 使用 `*.instructions.md` 配合 `applyTo`
+| 不支持 `applyTo`, 通过子目录嵌套实现
+
+| 自定义字段
+| 文件本身无字段
+| 非格式的一部分, frontmatter 中的 `applyTo`, `tools` 不生效
+
+| 工具限制
+| 不支持
+| 不支持
+
+| 初始生成
+| GitHub.com 可由 Cloud agent 自动生成
+| 无官方生成入口, 依赖手写或第三方工具
+|===
+
+=== 发现与加载机制
+
+==== copilot-instructions.md: 固定路径
+
+Copilot 在会话开始时读取 `.github/copilot-instructions.md`, 同一仓库的所有请求共用这一份文件. 路径级规则交给 `.github/instructions/` 下的 `*.instructions.md`:
+
+[source,yaml]
+----
+---
+applyTo: "services/order/**"
+---
+订单模块的改动必须同步更新 OrderEventSchema.
+----
+
+该文件通常命名为 `.github/instructions/order.instructions.md`. `applyTo` 支持逗号分隔的多个 glob 模式, 匹配路径相对于仓库根目录; `description` 字段则可在 Local harness 中供 agent 判断是否按需加载.
+
+==== AGENTS.md: 目录树就近合并
+
+`AGENTS.md` 没有唯一位置, agent 会沿目录树查找并将适用的文件合并:
+
+[plantuml, "AGENTS.md 层级合并机制", format=png]
+----
+@startuml
+rectangle "根目录 AGENTS.md\n构建命令, 代码风格" as R
+rectangle "services/AGENTS.md\n模块约定, 数据库规范" as S
+rectangle "services/order/AGENTS.md\n订单领域规则" as O
+rectangle "Agent 上下文" as C
+
+R --> C : 始终加载
+S --> C : 工作目录在 services 下时加载
+O --> C : 处理 order 目录文件时加载
+
+note bottom of C
+  多个文件内容合并
+  越靠近当前文件的规则越具体
+end note
+@enduml
+----
+
+不同工具的查找策略略有差异:
+
+* **Copilot:** 发现仓库根、工作目录、中间目录以及被操作文件路径上的 `AGENTS.md`, 并将适用内容合并; 目录树中最近的 `AGENTS.md` 优先.
+* **OpenAI Codex:** 沿"仓库根 -> 会话工作目录"构建指令链, 越靠后的指令越具体, 可理解为后者覆盖前者.
+* **VS Code Local harness:** 根目录 `AGENTS.md` 由 `chat.useAgentsMdFile` 控制; 嵌套文件默认关闭, 需额外开启 `chat.useNestedAgentsMdFiles`.
+
+`AGENTS.md` 常见的组织方式是按用途分节:
+
+[source,markdown]
+----
+# AGENTS.md
+
+## Setup commands
+
+- Install deps: pnpm install
+- Run tests: pnpm test
+
+## Code style
+
+- TypeScript strict mode
+- Single quotes, no semicolons
+
+## Boundaries
+
+- Never commit secrets
+- Ask before changing public APIs
+----
+
+=== Copilot 各特性面的支持差异
+
+[cols="3,2,2"]
+|===
+| Copilot 特性面 | copilot-instructions.md | AGENTS.md
+
+| GitHub.com Copilot Chat
+| icon:check[role=green] | icon:remove[role=red]
+
+| VS Code Copilot Chat
+| icon:check[role=green] | icon:check[role=green]
+
+| Copilot Cloud agent
+| icon:check[role=green] | icon:check[role=green]
+
+| Copilot Code review
+| icon:check[role=green] | icon:check[role=green]
+|===
+
+NOTE: `AGENTS.md` 属于"Agent 指令"类型, 目前并非所有 Copilot 特性都支持, GitHub.com 上的 Copilot Chat 只读取仓库级指令 `copilot-instructions.md`. 此外, Copilot 还会将仓库根目录的 `CLAUDE.md` 和 `GEMINI.md` 视为等价的 agent 指令文件.
+
+=== 选型建议
+
+==== 优先使用 copilot-instructions.md
+
+* 团队统一使用 GitHub Copilot, 且会用到 GitHub.com Chat, Code review 等全部特性面
+* 需要按文件路径限定规则, 依赖 `applyTo` 的精确匹配
+* 希望由 Copilot Cloud agent 自动生成初始版本
+
+==== 优先使用 AGENTS.md
+
+* 成员混用 Cursor, Codex, Gemini CLI 等多种工具
+* 大型仓库或 monorepo, 需要按目录拆分模块级规则
+* 开源项目, 需要向外部贡献者提供统一的 agent 协作约定
+* 希望指令文件在更换工具后直接复用, 不被单一生态锁定
+
+=== 共存与迁移策略
+
+两者同时存在时, Copilot 会**合并**所有适用的指令文件, 且不存在"谁覆盖谁"的固定优先级. 因此建议采用**单一事实来源**策略:
+
+. **确定事实来源.** 只服务 Copilot 时选 `copilot-instructions.md`; 需要多工具复用或目录分层时选 `AGENTS.md`.
+. **同一规则只写一处.** 避免两份文件各写一套产生冲突——冲突时模型行为取决于上下文顺序, 难以预测.
+. **补齐缺失的特性面.** 若主文件为 `AGENTS.md` 但团队使用 GitHub.com Copilot Chat, 需在 `.github/copilot-instructions.md` 中放置同步后的内容; 仅写一行对 `AGENTS.md` 的引用不保证被自动加载.
+. **路径级规则归位.** 局部规则只写在 `.github/instructions/**/*.instructions.md`, 不要塞进全局文件.
+. **在 CI 中校验.** 通过比较两份文件或将副本设为符号链接, 防止内容长期漂移.
+
+NOTE: 若只需要 Copilot 且仓库较大, 不必迁移到 `AGENTS.md`, 直接使用 `copilot-instructions.md` 搭配 `*.instructions.md` 即可获得路径级能力; 反之, 多工具团队应以 `AGENTS.md` 为主, 再按需兼容 Copilot 缺失的面.
+
+=== 常见误区与注意事项
+
+* **混淆 `AGENTS.md` 与 `AGENT.md`:** `AGENTS.md`(复数) 是仓库级指令文件, 只提供规则; agent 的身份与工具限制属于 custom agent 定义(如 `.github/agents/*.md`), 与本仓库文章中讨论的 agent 启动配置概念接近, 但与跨工具的 `AGENTS.md` 不是同一事物
+* **给 `AGENTS.md` 写 YAML frontmatter:** 其中的 `applyTo`, `tools` 不会被识别, 路径匹配只能靠目录嵌套或 `*.instructions.md`
+* **把路径级规则写进全局文件:** `copilot-instructions.md` 作用于全仓库, 局部规则应放到 `.github/instructions/` 下
+* **两份文件内容各写一套:** Copilot 合并所有适用指令, 冲突时无固定优先级, 输出不可预测
+* **认为 `AGENTS.md` 在所有 Copilot 面都生效:** GitHub.com Copilot Chat 目前只读取 `copilot-instructions.md`
+* **嵌套层级过多:** 每个被加载的 `AGENTS.md` 都会占用上下文窗口, 仅在模块确有独立约定时才拆分
+
+=== 总结
+
+* `copilot-instructions.md` 覆盖 Copilot 全部特性面, 配合 `*.instructions.md` 还能做路径匹配; `AGENTS.md` 跨工具、支持目录层级, 但尚未覆盖所有 Copilot 面
+* 只服务 Copilot 选前者; 多工具混用或大型仓库选后者
+* 两者共存时以一份为事实来源, 另一份保持同步, 避免规则冲突
+* 无论选择哪种格式, 高质量指令的写作标准一致: 精炼、可执行、可验证
