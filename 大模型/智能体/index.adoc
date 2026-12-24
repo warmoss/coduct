@@ -1,0 +1,19 @@
+include::OpenSpec原理讲解.adoc[]
+
+include::prompt写作指南.adoc[]
+
+include::Agent Instructions讲解.adoc[]
+
+include::skills写作指南.adoc[]
+
+include::AGENT.md写作指南.adoc[]
+
+include::大模型MCP原理讲解.adoc[]
+
+include::智能体客户端协议讲解.adoc[]
+
+include::智能体到智能体协议讲解.adoc[]
+
+include::大模型RAG原理讲解.adoc[]
+
+include::copilot-instructions.md和AGENTS.md对比.adoc[]
