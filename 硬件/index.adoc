@@ -11,3 +11,5 @@ include::UWB讲解.adoc[]
 include::NFC讲解.adoc[]
 
 include::IEEE 754 原理讲解.adoc[]
+
+include::Conexant SmartAudio HD讲解.adoc[]

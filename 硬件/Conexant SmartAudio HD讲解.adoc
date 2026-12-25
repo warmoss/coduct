@@ -1,0 +1,440 @@
+[[conexant-smartaudio-hd]]
+== Conexant SmartAudio HD讲解
+
+在 Windows 设备管理器中, 大量笔记本的音频设备显示为 **Conexant SmartAudio HD**; 声音设置里也能看到 "Speakers (Conexant SmartAudio HD)" 与 "Microphone (Conexant SmartAudio HD)" 这样的端点. 它既不是一款独立声卡, 也不是某个芯片型号, 而是 **Conexant 音频编解码器 (HDA Codec) + 厂商驱动 + SmartAudio 音效套件** 这一整套软硬件在系统里的名字. 本文从 HD Audio 规范出发, 讲清这个名字背后的硬件结构与驱动栈, 再给出常见故障的排查方法.
+
+参考: <<硬件/麦克风原理讲解.adoc#, 麦克风原理讲解>>, <<操作系统/中断原理讲解.adoc#, 中断原理讲解>>
+
+=== 什么是 Conexant SmartAudio HD
+
+Conexant:: 音频与通信芯片厂商. 1996 年从 Rockwell 半导体部门分拆独立, 早期以拨号 Modem 芯片起家, 后长期供应 PC 音频编解码器; 2017 年被 Synaptics 收购, 音频产品线并入 Synaptics.
+SmartAudio:: Conexant 随音频编解码器提供的软件套件, 由控制面板, 音效与语音处理组件 (插孔重映射, 麦克风阵列, 降噪, 均衡器等) 组成.
+HD:: High Definition Audio (HD Audio), Intel 于 2004 年发布并用于取代 AC'97 的音频规范, 硬件代号 Azalia.
+HDA Codec:: 遵循 HD Audio 规范的音频编解码器芯片, 集成 DAC, ADC, 混音器, 功放与插孔检测电路, 挂在主板的 HDA 总线上.
+
+设备名可以拆成三段来理解:
+
+* **Conexant** 是芯片厂商, 对应 HDA 枚举出的厂商 ID `VEN_14F1`.
+* **SmartAudio HD** 表示它走 HD Audio 规范, 并由 SmartAudio 软件套件提供播放与录音增强.
+* 同一个设备名下可能有 **多代不同的 codec 芯片**, 例如 CX20590, CX20753/4, CX20757 等.
+
+[NOTE]
+====
+"SmartAudio HD" 是厂商驱动在 INF 文件中写入的设备描述字符串 (`DeviceDesc`), 因此它出现在设备管理器与音频端点列表里. 一旦改用微软自带的通用驱动, 名字会退化为 "High Definition Audio Device".
+====
+
+=== 硬件结构: HDA 总线与 Codec
+
+HD Audio 把声卡的模拟部分彻底移出主板芯片组, 收进一颗独立的编解码器芯片, 控制器只负责 DMA 与数字链路. 理解这条链路, 才能理解后面的驱动行为.
+
+==== 总线拓扑
+
+[plantuml, "HD Audio 总线拓扑", format=png]
+----
+@startuml
+title HD Audio 总线与 Conexant Codec
+rectangle "CPU / PCH" {
+  [HD Audio 控制器] as ctrl
+}
+rectangle "主板音频子系统" {
+  [Conexant HDA Codec] as codec
+  [外部功放与模拟电路] as analog
+  [3.5mm 插孔 / 内置扬声器 / 麦克风] as jacks
+}
+database "系统内存 (DMA 缓冲区)" as dma
+
+ctrl <--> dma : DMA 读写音频流
+ctrl <--> codec : HDA Link
+codec <--> analog
+analog <--> jacks
+@enduml
+----
+
+链路的几个关键参数:
+
+* **HDA 控制器** 集成在 PCH 或芯片组中, 对系统表现为一个 PCI 设备 (设备类 0403). 音频流的缓冲区由它通过 DMA 直接读写.
+* **HDA Link** 是一条串行链路: 位时钟 24 MHz, 帧同步 48 kHz, 每帧恰好 500 个位时钟. 播放流, 录音流, 命令与响应复用这条链路, 音频流用 Stream ID 区分.
+* **Codec 地址** 共 4 位, 有效取值 0-14, 地址 15 预留给广播命令, 因此一个控制器最多挂 15 颗 codec.
+
+编解码器内部不做数字信号处理, 它只完成数模/模数转换, 模拟混音, 增益调节, 静音与插孔检测. 所有"怎么混, 往哪个插孔送, 音量多大"都由驱动下发命令控制.
+
+==== Codec 内部: Widget 树
+
+HDA 把 codec 内部建模成一棵树, 每个功能节点称为一个 **Widget**, 用 8 位的 Node ID (NID) 寻址. 根节点 `0x00` 下挂功能组 (例如 Audio Function Group), 功能组下再挂具体节点.
+
+[plantuml, "Codec 内部拓扑示例", format=png]
+----
+@startuml
+title HDA Codec 内部拓扑 (编号仅为示例)
+rectangle "Codec (地址 0)" {
+  rectangle "Audio Function Group (NID 0x01)" {
+    rectangle "DAC 0x02\n输出转换器" as dac
+    rectangle "Mixer 0x0A\n混音器" as mix
+    rectangle "Pin Complex 0x14\n内置扬声器" as spk
+    rectangle "Pin Complex 0x21\n耳机插孔" as hp
+    rectangle "Pin Complex 0x1B\n内置麦克风" as mic
+    rectangle "ADC 0x08\n输入转换器" as adc
+  }
+}
+dac --> mix
+mix --> spk
+mix --> hp
+mic --> adc
+@enduml
+----
+
+节点类型由 `WIDGET_CAP` 参数的 bits 23:20 给出:
+
+[cols="2,4,6"]
+|===
+| 类型值 | 节点类型 | 作用
+
+| 0x0 | Audio Output | 输出转换器 (DAC), 从 Stream 取数字音频
+| 0x1 | Audio Input | 输入转换器 (ADC), 把模拟信号转成数字流
+| 0x2 | Mixer | 模拟混音器, 支持多路输入加权求和
+| 0x3 | Selector | 输入选择器, 从连接表中选一路
+| 0x4 | Pin Complex | 引脚复合体, 对应一个物理插孔或板载端点
+| 0x5 | Power Widget | 电源状态控制
+| 0x6 | Volume Knob | 音量旋钮
+| 0xF | Vendor Defined | 厂商自定义节点
+|===
+
+真正决定"哪个节点是扬声器, 哪个是耳机孔"的, 不是节点编号, 而是 **Pin Complex 的默认配置** 与 **节点连接关系**, 两者都必须由驱动在枚举阶段读出来.
+
+==== HDA Verb: 驱动如何读写节点
+
+所有操作都通过 32 位命令 (Verb) 完成, 由控制器经 HDA Link 发往 codec. 命令分两种编码:
+
+[cols="3,3,6"]
+|===
+| 格式 | 位域 | 说明
+
+| 12 位 Verb | `[31:28]` codec 地址, `[27:20]` Node ID, `[19:8]` Verb, `[7:0]` 载荷 | 载荷只有 8 位, 参数较多的操作使用这种格式
+
+| 8 位 Verb | `[31:28]` codec 地址, `[27:20]` Node ID, `[19:12]` Verb, `[11:0]` 载荷 | 载荷 12 位, 用于取值稍大的短命令
+|===
+
+常用 Verb 与参数 ID 如下:
+
+[cols="2,5,7"]
+|===
+| 编号 | 名称 | 作用
+
+| 0xF00 | GET_PARAMETERS | 读取节点能力参数, 载荷为参数 ID
+| 0xF02 | GET_CONNECT_LIST | 读取连接表项, 得到拓扑关系
+| 0x701 | SET_CONNECT_SEL | 从连接表中选择一路输入
+| 0x300 | SET_AMP_GAIN_MUTE | 设置节点增益与静音
+| 0xB00 | GET_AMP_GAIN_MUTE | 读取当前增益与静音状态
+| 0x71C | SET_CONFIG_DEFAULT_BYTES_0 | 写入引脚默认配置的低 4 字节
+| 0x705 | SET_POWER_STATE | 设置节点电源状态 (D0-D3)
+| 0xF09 | GET_PIN_SENSE | 读取插孔是否插入以及阻抗
+|===
+
+[cols="2,4,6"]
+|===
+| 参数 ID | 名称 | 含义
+
+| 0x00 | VENDOR_ID | 厂商 ID 与芯片 ID, Conexant 为 `0x14F1xxxx`
+| 0x01 | SUBSYSTEM_ID | 子系统 ID, 由 BIOS 写入
+| 0x04 | NODE_COUNT | 子节点数量与起始 NID, 用于递归枚举
+| 0x09 | AUDIO_WIDGET_CAP | 节点类型与能力位
+| 0x0C | PIN_CAP | 引脚能力, 例如是否支持插孔检测与存在检测
+| 0x0E | CONNLIST_LEN | 连接表长度
+|===
+
+以读取根节点的厂商/芯片 ID 为例:
+
+[source,c]
+----
+/* 组装一条 12 位 verb + 8 位载荷的 HDA 命令 */
+static uint32_t hda_cmd(uint8_t addr, uint8_t nid, uint16_t verb, uint8_t payload)
+{
+    return ((uint32_t)addr << 28) | ((uint32_t)nid << 20)
+         | ((uint32_t)verb << 8) | payload;
+}
+
+/* GET_PARAMETERS (0xF00), 参数 0x00 (VENDOR_ID) */
+uint32_t cmd = hda_cmd(0, 0x00, 0xF00, 0x00);   /* 0x000F0000 */
+
+/* 编解码器返回 0x14F1506E: 厂商 0x14F1 (Conexant), 芯片 0x506E (CX20590) */
+----
+
+==== 拓扑枚举流程
+
+驱动加载时按以下步骤还原整棵拓扑树:
+
+. 向根节点 `0x00` 发 `GET_PARAMETERS(0x04)`, 得到功能组的数量与起始 NID.
+. 逐个读取功能组的 `WIDGET_CAP`, 找到 Audio Function Group, 并读取其默认设备与能力.
+. 对 Function Group 下的每个节点读取 `WIDGET_CAP` 判断类型, 再用 `CONNLIST_LEN` 与 `GET_CONNECT_LIST` 读出连接表, 建立有向图.
+. 对每个 Pin Complex 读取 `PIN_CAP` 与 4 个字节的引脚默认配置 (`GET_CONFIG_DEFAULT_BYTES_0` 到 `_3`), 确定它的用途, 位置和检测能力.
+. 按引脚默认配置中的"设备类型 + 关联组"把物理插孔归并成端点, 例如"内置扬声器", "耳机", "内置麦克风".
+. 在图上搜索从 DAC 到 Pin Complex, 以及从 Pin Complex 到 ADC 的路径, 为每条路径上的音量, 静音, 选择器生成内部控制对象.
+
+=== Pin Configuration: 插孔的"身份证"
+
+HDA 规范为每个 Pin Complex 定义了一个 32 位的 **引脚默认配置** (Pin Configuration Default), 用来描述这个引脚的物理含义. 它的布局如下:
+
+[cols="2,3,7"]
+|===
+| 位域 | 字段 | 说明
+
+| 31:30 | Port Connectivity | 00 插孔, 01 无物理连接, 10 固定功能 (板载), 11 两者皆可
+| 29:24 | Location | 内部还是外部, 以及前置, 后置, 左, 右等位置
+| 23:20 | Default Device | 用途, 如 0x0 线路输出, 0x1 扬声器, 0x2 耳机输出, 0x8 线路输入, 0xA 麦克风输入
+| 19:16 | Connection Type | 接口类型, 1 表示 3.5mm 插孔
+| 15:12 | Color | 颜色, 4 表示绿色, 2 表示灰色
+| 11:8 | Misc | 杂项标志, 例如忽略插孔检测
+| 7:4 | Default Association | 关联组编号, 同组的引脚属于同一个端点
+| 3:0 | Sequence | 组内序号
+|===
+
+例如常见的 `0x0221401F` 解码后表示: 插孔 (00), 外部前置 (02), 耳机输出 (2), 3.5mm 插孔 (1), 绿色 (4), 关联组 1, 序号 15. 这也是绝大多数笔记本耳机孔的典型配置.
+
+该值并非写在 codec 的只读区域, 而是 **BIOS 在 POST 阶段通过 SET_CONFIG_DEFAULT 系列 Verb 写入** 的. 因此同一颗 codec 在不同机型上引脚含义可能完全不同, 驱动无法靠芯片型号猜出布局, 必须读取 BIOS 写入的值, 或者由驱动按机型 (quirk) 覆盖.
+
+==== 插孔检测与自动切换
+
+Pin Complex 同时承担插孔检测: codec 监测到插拔会引起 PRESENCE_DETECT 位变化, 并向控制器发出 **非请求响应** (Unsolicited Response), 触发一次中断. 后续处理流程如下:
+
+[plantuml, "插孔检测时序", format=png]
+----
+@startuml
+title 耳机插入后的插孔检测时序
+actor 用户 as user
+participant "Pin Complex" as pin
+participant "HDA 控制器" as ctrl
+participant "Conexant 迷你端口驱动" as drv
+participant "Windows 音频引擎" as engine
+
+user -> pin : 插入 3.5mm 耳机
+pin -> ctrl : Unsolicited Response (插孔状态变化)
+ctrl -> drv : 中断
+drv -> pin : GET_PIN_SENSE
+pin --> drv : PRESENCE_DETECT = 1
+drv -> pin : SET_CONNECT_SEL (切到耳机通路)
+drv -> engine : 上报端点状态变化
+engine --> user : 声音切换到耳机
+@enduml
+----
+
+如果 BIOS 写入的引脚配置与实际布线不符, 这套机制就会失效: 典型表现是插入耳机后声音仍走外放, 或者系统里始终只剩耳机端点. 同一物理插孔还可以通过改写引脚配置被复用成线路输出或麦克风输入, 这就是 SmartAudio 控制面板里的 **插孔重映射** (Jack Retasking).
+
+=== SmartAudio 驱动栈与音效处理
+
+==== Windows 驱动栈
+
+[plantuml, "Windows 音频驱动栈", format=png]
+----
+@startuml
+title Conexant SmartAudio HD 的 Windows 驱动栈
+package "用户态" {
+  [音频应用] as app
+  [WASAPI / 音频引擎] as engine
+  [audiodg.exe\nAPO 音效处理] as audiodg
+  [SmartAudio 控制面板] as panel
+}
+package "内核态" {
+  [ks.sys / portcls.sys\n端口类框架] as port
+  [Conexant 迷你端口驱动] as mini
+  [hdaudbus.sys\nHD Audio 总线驱动] as bus
+}
+package "硬件" {
+  [Conexant HDA Codec] as codec
+}
+
+app --> engine
+engine --> audiodg
+audiodg --> port
+port --> mini
+mini --> bus
+bus --> codec : HDA Link
+panel --> mini : 私有 IOCTL
+@enduml
+----
+
+各层职责:
+
+[cols="2,4,6"]
+|===
+| 层级 | 组件 | 职责
+
+| 总线驱动 | hdaudbus.sys | 驱动 PCI 上的 HD Audio 控制器, 枚举 codec 子设备, 提供 HDA Link 收发接口
+| 端口类 | ks.sys, portcls.sys | WDM 音频端口类框架, 提供流, 属性, 拓扑接口
+| 厂商迷你端口 | Conexant 驱动, 常见文件名为 CHDRT64.sys | 解析 codec 拓扑, 处理插孔检测, 实现 SmartAudio 私有控制
+| 音效处理 | SmartAudio APO (用户态 DLL) | 在 audiodg.exe 进程中执行均衡, 降噪, 麦克风阵列等处理
+| 用户态服务 | audiodg.exe | Windows 音频引擎的隔离进程, 承载 APO 链
+| 控制面板 | SmartAudio 应用 | 暴露音效模式, 插孔重映射, 麦克风设置
+|===
+
+Conexant 驱动注册后, codec 子设备在设备管理器中就以 "Conexant SmartAudio HD" 的名称出现; 其音频端点则在系统里注册为 "Speakers (Conexant SmartAudio HD)" 与 "Microphone (Conexant SmartAudio HD)". 如果系统只加载了微软的通用 HDA 类驱动 `hdaudio.sys`, 设备名会变成 "High Definition Audio Device", 插孔重映射, 麦克风阵列等厂商功能也随之消失.
+
+==== APO 与音频引擎
+
+APO (Audio Processing Object) 是 Windows 提供的用户态音频处理插件接口. 音频引擎在 `audiodg.exe` 中按链路依次调用 APO:
+
+* **SFX** (Stream Effects): 按音频流处理, 例如对某个应用的音效.
+* **MFX** (Mode Effects): 按音频模式处理.
+* **EFX** (Endpoint Effects): 按端点处理, SmartAudio 的音效, 扬声器保护, 麦克风阵列处理通常注册在这一层.
+
+每个 APO 在系统中以 COM 对象注册, 并通过属性存储挂在对应端点上. Windows 设置中的"音频增强"开关, 控制的就是这条 APO 链是否启用. 实践中的一个重要结论是: **很多"麦克风声音小 / 有杂音 / 有回声"的问题根源在 APO 而不是硬件**, 关闭音频增强往往可以立刻验证.
+
+==== SmartAudio 提供的典型功能
+
+[cols="3,6,5"]
+|===
+| 功能 | 作用 | 依赖机制
+
+| 插孔检测与自动切换 | 耳机插入时自动切走外放, 拔出后切回 | Pin Complex 的 PRESENCE_DETECT 与驱动路由
+| 插孔重映射 | 把 3.5mm 复合插孔复用为线路输出或麦克风输入 | 改写引脚默认配置
+| 麦克风阵列与波束成形 | 多麦克风提升远场拾音并抑制侧向噪声 | EFX 层 APO
+| 回声消除 (AEC) | 消除外放声音被麦克风重新拾取造成的回声 | EFX 层 APO 与参考信号
+| 噪声抑制与自动增益 | 抑制环境噪声, 稳定录音音量 | EFX 层 APO
+| 均衡器与音效模式 | 按电影, 音乐, 语音等模式调整频响 | APO 与编解码器增益控制
+| 电源管理 | 空闲时让节点进入 D3, 降低待机功耗 | HDA SET_POWER_STATE
+|===
+
+较新的 Conexant codec 还集成了扬声器保护与智能功放控制, 由驱动读取功放状态并限制输出功率, 这部分能力同样依赖厂商迷你端口驱动, 换成通用驱动后不可用.
+
+=== 驱动匹配与安装
+
+==== 硬件 ID 的构成
+
+Windows 为 codec 子设备生成的硬件 ID 形如:
+
+[source,text]
+----
+HDAUDIO\FUNC_01&VEN_14F1&DEV_510F&SUBSYS_10280CD5&REV_1001
+----
+
+[cols="2,6"]
+|===
+| 字段 | 含义
+
+| FUNC_01 | 功能组类型, 01 表示音频, 02 表示 Modem
+| VEN_14F1 | 厂商 ID, 14F1 即 Conexant
+| DEV_510F | 编解码器 ID, 对应具体型号 (CX20753/4)
+| SUBSYS_10280CD5 | 子系统 ID, 前 4 位是 OEM 厂商 (1028 为 Dell, 103C 为 HP, 17AA 为 Lenovo), 后 4 位是机型
+| REV_1001 | 芯片修订版本
+|===
+
+子系统的值由 BIOS 写入 codec, 编码了这台机器的板级设计. 同一颗 codec 在不同 OEM 机型上的引脚布局, 功放型号, 麦克风数量都可能不同, 所以 **厂商 INF 必须精确匹配 SUBSYS**, 并为每个机型附带对应的配置参数. 强行给别的机型安装 INF 可能也能出声, 但插孔检测与麦克风阵列往往不正常.
+
+常见 Conexant 笔记本 codec 与其 `DEV` 值对应关系:
+
+[cols="3,3,6"]
+|===
+| Codec | DEV | 典型平台
+
+| CX20561 | 0x5045 | 早期酷睿 2 平台
+| CX20583 | 0x5051 | 早期酷睿 2 平台
+| CX20585 | 0x5066 | 第一代酷睿移动平台
+| CX20588 | 0x5068 | 第二代酷睿移动平台
+| CX20590 | 0x506E | 第二代与第三代酷睿移动平台
+| CX20751/2 | 0x50F1 | 第四代酷睿移动平台
+| CX20753/4 | 0x510F | 第四代与第五代酷睿移动平台
+| CX20756 | 0x5114 | 第五代酷睿移动平台
+| CX20757 | 0x5115 | 第五代与第六代酷睿移动平台
+|===
+
+具体型号以设备管理器中的硬件 ID 或 Linux 下的 `/proc/asound` 输出为准.
+
+==== 驱动包组成
+
+[cols="3,6"]
+|===
+| 文件 | 作用
+
+| *.inf | 安装脚本, 匹配硬件 ID, 注册服务与 APO
+| 迷你端口 .sys | 编解码器驱动, 例如 CHDRT64.sys
+| APO .dll | 用户态音效与麦克风处理组件
+| *.cat | 驱动签名, Windows 10 起要求驱动包整体签名
+| 控制面板与配置文件 | SmartAudio 界面及按机型调优的参数
+|===
+
+如果只安装了 `.inf` 与 `.sys` 而没有安装 APO 与控制面板, 系统能出声, 但增强功能不完整, 控制面板也不会出现.
+
+=== 常见问题与排查
+
+==== 典型故障对照
+
+[cols="3,4,5"]
+|===
+| 现象 | 可能根因 | 处置
+
+| 设备管理器出现黄色感叹号, 属性中报代码 10 或 43 | 驱动与 codec 不匹配, 或安装过程被打断 | 卸载厂商驱动后, 安装该机型 OEM 提供的完整驱动包
+| 更新 Windows 后突然无声 | Windows Update 用通用 HDA 驱动覆盖了厂商驱动 | 设备管理器 → 驱动程序 → 回退驱动程序
+| 插入耳机无声, 或一直显示耳机已插入 | 引脚默认配置与实际布线不符, 插孔检测失效 | 检查 BIOS 设置, 回退厂商驱动; Linux 下用 hdajackretask 修正
+| 麦克风无声或音量极小 | 阵列麦克风未校准, 或 APO 未加载 | 检查音频增强开关, 重装完整驱动包
+| 无法找到 SmartAudio 控制面板 | 只装了基础驱动, 缺少应用组件 | 安装 OEM 完整驱动包
+| 扬声器破音或声音发闷 | 功放保护参数缺失, 或音效模式配置异常 | 使用 OEM 驱动, 关闭音频增强后对比验证
+|===
+
+==== Windows 侧排查命令
+
+[source,powershell]
+----
+# 列出音频类设备及其状态
+Get-PnpDevice -Class MEDIA | Format-Table Status, FriendlyName, InstanceId -AutoSize
+
+# 定位 Conexant 设备并读取硬件 ID 与驱动信息
+$dev = Get-PnpDevice -Class MEDIA | Where-Object { $_.FriendlyName -like "*Conexant*" } | Select-Object -First 1
+Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_HardwareIds |
+    Select-Object -ExpandProperty Data
+Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_DriverVersion
+
+# 查看系统里已安装的驱动包, 定位厂商驱动对应的 oemXX.inf
+pnputil /enum-drivers
+
+# 安装完整驱动包并绑定到设备
+pnputil /add-driver "D:\Download\ConexantSmartAudioHD\ConexantSmartAudioHD.inf" /install
+----
+
+[NOTE]
+====
+回退驱动只需在设备管理器中打开 "回退驱动程序". 如果回退不可用, 可以用 `pnputil /delete-driver oemXX.inf /uninstall` 卸载厂商驱动, 再重新安装正确版本; 卸载前建议先导出一份驱动备份, 老机型的 OEM 驱动包如今并不容易找到.
+====
+
+排查时可以按以下顺序缩小范围:
+
+. **确认硬件是否被枚举**: `Get-PnpDevice -Class MEDIA` 能看到 "Conexant SmartAudio HD" 或 "High Definition Audio Device", 说明控制器与 codec 通信正常.
+. **确认当前用的是哪个驱动**: 查看 `DriverVersion` 与驱动提供商, 若提供商是 Microsoft, 说明已退回通用驱动.
+. **确认端点与路由**: 在声音设置中检查输入输出设备是否齐全, 插拔耳机观察端点是否变化, 判断插孔检测是否工作.
+. **确认 APO 影响**: 关闭"音频增强"后对比结果, 若恢复正常, 问题在音效链路而非编解码器本身.
+. **确认系统与固件**: 更新 BIOS, 排除引脚配置过旧导致的插孔识别错误.
+
+==== Linux 侧对照
+
+同一套硬件在 Linux 上由 `snd_hda_intel` 与 `patch_conexant` 驱动, 观察手段更直接:
+
+[source,shell]
+----
+# 查看控制器与 codec 识别过程
+lspci -nn | grep -i audio
+dmesg | grep -iE 'snd_hda|conexant'
+
+# 查看 codec 拓扑: 节点, 引脚默认配置与引脚能力
+cat '/proc/asound/card0/codec#0' | grep -E 'Codec:|Node 0x|Pin Default|Pin-ctls'
+
+# 图形化修正引脚用途 (Debian/Ubuntu 需安装 alsa-tools-gui)
+sudo hdajackretask
+----
+
+`dmesg` 中会看到类似下面的输出, 其中芯片名就是 `VENDOR_ID` 返回的低 16 位:
+
+[source,text]
+----
+snd_hda_codec_conexant hdaudioC0D0: CX20590: BIOS auto-probing.
+snd_hda_codec_conexant hdaudioC0D0: autoconfig for CX20590: line_outs=1 (0x1f/0x0/0x0/0x0/0x0) type:speaker
+----
+
+Linux 内核的 `patch_conexant.c` 中维护着大量按机型区分的 quirk 表, 处理的就是 BIOS 引脚配置错误或不完整的情况, 这也是判断 Windows 侧问题是否属于引脚配置的很好参照.
+
+=== 总结
+
+* **Conexant SmartAudio HD 是一套组合**: Conexant 的 HDA 编解码器, 厂商迷你端口驱动, 以及 SmartAudio 音效套件, 名称来自驱动 INF 中的设备描述.
+* **HDA 把模拟电路收进 codec**: 控制器负责 DMA 与串行链路, codec 只做转换, 混音与插孔检测, 全部行为由驱动通过 Verb 控制.
+* **拓扑与语义来自枚举数据**: 节点连接表决定音频通路, 引脚默认配置决定插孔用途, 后者由 BIOS 写入, 是插孔识别类故障的高发点.
+* **音效与麦克风处理在用户态 APO 中完成**: 运行于 `audiodg.exe`, 由 Windows 的音频增强开关控制, 更换通用驱动后不可用.
+* **驱动必须匹配 SUBSYS**: 板级布局与功放差异要求按机型安装 OEM 驱动包, 不要用其他机型的 INF 强行替代.
+
+老机型在 Windows 11 上往往没有官方新版驱动, 优先使用 Windows Update 提供的驱动或原 OEM 驱动包, 并避免被自动更新覆盖; 若只需基础播放功能, 微软通用 HDA 驱动是稳定之选, 但要接受厂商增强功能缺失, 以及可能出现的插孔检测偏差.
